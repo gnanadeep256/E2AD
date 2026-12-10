@@ -1,0 +1,66 @@
+{
+  "dataset_root": "/kaggle/input/datasets/gnanadeepthatavarthi/br35h-dataset/BR35H",
+  "original_folder_excluded": true,
+  "counts": {
+    "train_normal": 1000,
+    "test_normal": 500,
+    "test_abnormal": 1500,
+    "test_total": 2000,
+    "total_prepared": 3000
+  },
+  "extensions": {
+    ".jpg": 3000
+  },
+  "color_modes": {
+    "RGB": 2891,
+    "L": 105,
+    "RGBA": 3,
+    "P": 1
+  },
+  "top_10_dimensions": [
+    [
+      "225x225",
+      327
+    ],
+    [
+      "630x630",
+      127
+    ],
+    [
+      "201x251",
+      71
+    ],
+    [
+      "300x168",
+      49
+    ],
+    [
+      "232x217",
+      48
+    ],
+    [
+      "228x221",
+      47
+    ],
+    [
+      "150x198",
+      44
+    ],
+    [
+      "200x252",
+      41
+    ],
+    [
+      "428x417",
+      39
+    ],
+    [
+      "227x222",
+      38
+    ]
+  ],
+  "unreadable_count": 0,
+  "duplicate_sha256_group_count": 1,
+  "cross_split_train_test_sha256_count": 0,
+  "cross_split_train_test_duplicates": []
+}

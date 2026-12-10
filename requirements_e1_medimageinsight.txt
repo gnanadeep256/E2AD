@@ -1,0 +1,9 @@
+# Optional E1 dependencies for the upstream MedImageInsight DaViT encoder.
+# Do not install/upgrade torch or torchvision from this file so the Kaggle
+# runtime's existing CUDA-compatible PyTorch build is preserved.
+einops>=0.8.0
+timm>=1.0.9
+mup>=1.0.0
+PyYAML>=6.0.2
+safetensors>=0.4.3
+huggingface_hub>=0.26.0

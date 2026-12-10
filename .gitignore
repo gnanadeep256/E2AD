@@ -9,11 +9,11 @@ __pycache__/
 *$py.class
 */__pycache__/
 
-# Datasets (large image archives)
-BR35H/
-APTOS/
-ISIC2018/
-OCT2017/
+# Datasets (large image archives, anchored to root so baselines/E0/metrics/* stay trackable)
+/BR35H/
+/APTOS/
+/ISIC2018/
+/OCT2017/
 kaggle_dataset_isic/
 scratch/
 *.zip
@@ -24,6 +24,72 @@ saved_models/
 checkpoints/
 *.pth
 *.pt
+*.safetensors
+*.bin
+*.ckpt
+*.h5
+*.onnx
+*.pkl
+*.npy
+*.npz
+
+# Hugging Face / downloaded foundation model caches
+.hf_cache/
+huggingface_cache/
+hf_snapshots/
+2024.09.27/
+
+# Datasets (never commit medical images or raw datasets; preserve Python modules under datasets/, repo figures, and baselines/E0/metrics/)
+/data/
+/kaggle_input/
+/ISIC-2018/
+/isic-2k18/
+/datasets/kermany*/
+/datasets/OCT2017/
+/datasets/APTOS*/
+/datasets/ISIC*/
+/datasets/isic*/
+/datasets/BR35H*/
+/data/**/*.jpg
+/data/**/*.jpeg
+/data/**/*.png
+/data/**/*.dcm
+/data/**/*.nii
+/data/**/*.nii.gz
+/datasets/**/*.jpg
+/datasets/**/*.jpeg
+/datasets/**/*.png
+/datasets/**/*.dcm
+/datasets/**/*.nii
+/datasets/**/*.nii.gz
+
+# Experiment outputs (never commit artifacts)
+*_E1_MedImageInsight_Results/
+*_e1_medimageinsight_results/
+*_e1_medimageinsight_artifacts/
+*_ea2d_artifacts/
+E1_MedImageInsight_OCT2017/
+E2AD_OCT2017/
+*_E2AD_Results/
+artifacts/
+outputs/
+
+# Hugging Face cache alias
+hf_cache/
+.huggingface/
+
+# Tokens, credentials & secrets
+.env
+.env.*
+*.pem
+*.key
+*.p12
+kaggle.json
+.secrets/
+*credentials*
+*secret*
+*token*
+*api_key*
 
 # Logs & TensorBoard
 runs/

@@ -1,0 +1,22 @@
+{
+  "data_dir": "/kaggle/input/datasets/gnanadeepthatavarthi/aptos-dataset/APTOS",
+  "csv_path": "/kaggle/input/datasets/gnanadeepthatavarthi/aptos-dataset/APTOS/original/train.csv",
+  "prepared_counts": {
+    "train_normal": 1000,
+    "test_normal": 805,
+    "test_abnormal": 1857,
+    "total": 3662
+  },
+  "csv_grade_counts": {
+    "0": 1805,
+    "1": 370,
+    "2": 999,
+    "3": 193,
+    "4": 295
+  },
+  "disjoint_verified": true,
+  "csv_cross_verified": true,
+  "full_pil_verify_performed": false,
+  "corrupt_file_count": null,
+  "competition_unlabeled_test_images_used": false
+}

@@ -83,36 +83,60 @@ class E2AD(nn.Module):
                  reshape=True,
                  bn_pretrain=False,
                  anomap_layer=[1, 2, 3],
+                 encoder_name="resnet50",
+                 pretrained_encoder=True,
+                 encoder_kwargs=None,
+                 alpha_aux=0.5,
                  ):
         super().__init__()
 
-        self.edc_encoder   = resnet50(pretrained=True)
+        self.img_size = img_size
+        self.encoder_name = str(encoder_name or "resnet50")
+        enc_key = self.encoder_name.lower()
+        enc_kw = dict(encoder_kwargs or {})
+
+        if enc_key in ("resnet50", "resnet50_imagenet"):
+            self.edc_encoder = resnet50(pretrained=bool(pretrained_encoder), **enc_kw)
+        elif enc_key in ("medimageinsight", "medimageinsight_davit", "davit"):
+            from models.medimageinsight_e2ad import build_medimageinsight_e2ad_encoder
+            enc_kw.setdefault("input_size", img_size)
+            enc_kw.setdefault("pretrained", bool(pretrained_encoder))
+            self.edc_encoder = build_medimageinsight_e2ad_encoder(**enc_kw)
+        else:
+            raise ValueError(
+                f"Unsupported E2AD encoder_name={encoder_name!r}. "
+                "Supported: 'resnet50', 'medimageinsight_davit'."
+            )
+
+        self.encoder_has_batchnorm = any(
+            isinstance(m, _BatchNorm) for m in self.edc_encoder.modules()
+        )
         self.edc_decoder_1 = resnet50_decoder_sc(pretrained=False, inplanes=[2048])
         self.edc_decoder_2 = resnet50_decoder_sc(pretrained=False, inplanes=[2048])
 
         self.edc_decoder_1.layer4 = None
         self.edc_decoder_2.layer4 = None
-                
+
         self.train_encoder = train_encoder
         self.stop_grad = stop_grad
         self.reshape = reshape
         self.bn_pretrain = bn_pretrain
         self.anomap_layer = anomap_layer
-        
+        self.alpha_aux = float(alpha_aux)
+
         self.sa1 = SA(1024)
         self.sa2 = SA(512)
-        
+
         self.sa3 = SA(1024)
         self.sa4 = SA(512)
-        
-        
-        
-        
+
     def forward(self, x, return_rcar_maps=False):
         if not self.train_encoder and self.edc_encoder.training:
             self.edc_encoder.eval()
-            
-        if self.bn_pretrain and self.edc_encoder.training:
+
+        # Only freeze encoder BN running stats when the encoder actually contains BatchNorm layers.
+        # For MedImageInsight DaViT (LayerNorm + DropPath), keep DropPath active when training.
+        if self.bn_pretrain and self.encoder_has_batchnorm and self.edc_encoder.training:
             self.edc_encoder.eval()
 
         x_rot = torch.rot90(x, 2, (2, 3))
@@ -164,7 +188,7 @@ class E2AD(nn.Module):
         loss_1 = (l1 + l2 + l3)
         loss_2 = (l4 + l5 + l6)
         
-        loss = (0.5 * loss_1 + 0.5 * loss_2)  + 0.5 * e_loss
+        loss = (0.5 * loss_1 + 0.5 * loss_2) + self.alpha_aux * e_loss
 
         p2 = F.interpolate(p2, scale_factor=2)
         p3 = F.interpolate(p3, scale_factor=4)
@@ -183,8 +207,23 @@ class E2AD(nn.Module):
             e2_std = F.normalize(e2_1.permute(1, 0, 2, 3).flatten(1), dim=0).std(dim=1).mean()
             e3_std = F.normalize(e3_1.permute(1, 0, 2, 3).flatten(1), dim=0).std(dim=1).mean()
 
-        ret_dict = {'loss': loss, 'p_all_1': p_all_1, 'p_all_2': p_all_2, 'p1': p1, 'p2': p2, 'p3': p3, 'p4': p4, 'p5': p5, 'p6': p6,
-                    'e1_std': e1_std, 'e2_std': e2_std, 'e3_std': e3_std}
+        ret_dict = {
+            'loss': loss,
+            'loss_O': loss_1.detach(),
+            'loss_T': loss_2.detach(),
+            'loss_aux': e_loss.detach(),
+            'p_all_1': p_all_1,
+            'p_all_2': p_all_2,
+            'p1': p1,
+            'p2': p2,
+            'p3': p3,
+            'p4': p4,
+            'p5': p5,
+            'p6': p6,
+            'e1_std': e1_std,
+            'e2_std': e2_std,
+            'e3_std': e3_std,
+        }
 
         if getattr(self, 'enable_rcar', False) or return_rcar_maps:
             # Differentiable residual maps for R-CAR consistency

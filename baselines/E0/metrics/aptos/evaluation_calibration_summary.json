@@ -1,0 +1,18 @@
+{
+  "checkpoint_used": "checkpoints/final.pth",
+  "checkpoint_iteration": 1200,
+  "calibration_split": "calibration_normal_100",
+  "num_calibration_images": 100,
+  "percentile": 95.0,
+  "frozen_threshold": 0.28198701441287993,
+  "decision_rule": "predicted_label = 1 (ABNORMAL) if anomaly_score >= frozen_threshold else 0 (NORMAL)",
+  "calibration_score_stats": {
+    "mean": 0.23237118974328042,
+    "std": 0.03363952041698944,
+    "min": 0.1677861511707306,
+    "median": 0.23095010221004486,
+    "max": 0.42531293630599976
+  },
+  "calibration_images_flagged_abnormal": 5,
+  "note": "Threshold derived strictly from 100 NORMAL calibration images; NOT F1-optimized on test labels."
+}

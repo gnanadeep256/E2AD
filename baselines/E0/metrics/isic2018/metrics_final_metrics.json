@@ -1,0 +1,33 @@
+{
+  "auroc": 0.908130081300813,
+  "auprc": 0.7756399932398852,
+  "accuracy": 0.7098445595854922,
+  "precision": 0.8181818181818182,
+  "recall_sensitivity": 0.2571428571428571,
+  "specificity": 0.967479674796748,
+  "f1_score": 0.391304347826087,
+  "tp": 18,
+  "tn": 119,
+  "fp": 4,
+  "fn": 52,
+  "threshold": 0.3813055455684662,
+  "calibration_summary": {
+    "checkpoint": "checkpoints/final.pth",
+    "completed_iter": 400,
+    "num_calibration_normal": 335,
+    "percentile": 95.0,
+    "threshold": 0.3813055455684662,
+    "rule": "anomaly_score >= threshold -> ABNORMAL (1)",
+    "cal_mean": 0.3220794887685064,
+    "cal_std": 0.0352146541011774,
+    "cal_flagged_count": 17
+  },
+  "test_total": 193,
+  "test_normal_count": 123,
+  "test_abnormal_count": 70,
+  "amap_reduction": "mean",
+  "checkpoint": "checkpoints/final.pth",
+  "completed_iter": 400,
+  "seed": 0,
+  "execution_mode": "strict"
+}

@@ -1,0 +1,5 @@
+cuda_available: True
+gpu_count: 2
+use_data_parallel: True
+gpu_0: Tesla T4 | 14.56 GB VRAM | CC 7.5 | SMs=40
+gpu_1: Tesla T4 | 14.56 GB VRAM | CC 7.5 | SMs=40

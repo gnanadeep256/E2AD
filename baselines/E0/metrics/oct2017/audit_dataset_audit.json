@@ -1,0 +1,88 @@
+{
+  "data_dir": "/kaggle/input/datasets/paultimothymooney/kermany2018/OCT2017 ",
+  "expected_counts": {
+    "train": {
+      "NORMAL": 26315,
+      "CNV": 37205,
+      "DME": 11348,
+      "DRUSEN": 8616
+    },
+    "val": {
+      "NORMAL": 8,
+      "CNV": 8,
+      "DME": 8,
+      "DRUSEN": 8
+    },
+    "test": {
+      "NORMAL": 242,
+      "CNV": 242,
+      "DME": 242,
+      "DRUSEN": 242
+    }
+  },
+  "observed_counts": {
+    "train": {
+      "NORMAL": 26315,
+      "CNV": 37205,
+      "DME": 11348,
+      "DRUSEN": 8616
+    },
+    "val": {
+      "NORMAL": 8,
+      "CNV": 8,
+      "DME": 8,
+      "DRUSEN": 8
+    },
+    "test": {
+      "NORMAL": 242,
+      "CNV": 242,
+      "DME": 242,
+      "DRUSEN": 242
+    }
+  },
+  "counts_match_kaggle_kermany2018": true,
+  "primary_train_count": 26315,
+  "pooled_eval_counts_by_class": {
+    "NORMAL": 250,
+    "CNV": 250,
+    "DME": 250,
+    "DRUSEN": 250
+  },
+  "pooled_eval_total": 1000,
+  "val_count": 32,
+  "test_count": 968,
+  "extensions_distribution": {
+    ".jpeg": 84484
+  },
+  "zero_byte_count": 0,
+  "zero_byte_files": [],
+  "full_corruption_audit_performed": false,
+  "reused_previous_full_audit": false,
+  "corrupt_checked_splits": [],
+  "pil_images_checked": 0,
+  "pil_audit_elapsed_sec": 0.0,
+  "corrupt_count": null,
+  "corrupt_files": [],
+  "metadata_fingerprint": "2137c7f4f63cbde9b4750291974a3a67b59cbb903525b0ac03d0a70342c7aada",
+  "disclosed_train_test_duplicates": [
+    {
+      "filename": "NORMAL-1759350-1.jpeg",
+      "train_sha256": "8652b1858f76560ef271f42873e3ef51183f6c593be97c100d7be92a5a37e3e5",
+      "test_sha256": "8652b1858f76560ef271f42873e3ef51183f6c593be97c100d7be92a5a37e3e5",
+      "exact_match": true
+    },
+    {
+      "filename": "NORMAL-629493-1.jpeg",
+      "train_sha256": "5d4fef07a7e38cc2f0f97f98fc5f09729f750b0fbc91154e9a1828ddbffa1a30",
+      "test_sha256": "5d4fef07a7e38cc2f0f97f98fc5f09729f750b0fbc91154e9a1828ddbffa1a30",
+      "exact_match": true
+    },
+    {
+      "filename": "NORMAL-76914-1.jpeg",
+      "train_sha256": "16905102c923f32cf213218e507cb556daea2c13b60ca6d18643ec03e3242738",
+      "test_sha256": "16905102c923f32cf213218e507cb556daea2c13b60ca6d18643ec03e3242738",
+      "exact_match": true
+    }
+  ],
+  "evaluation_protocol_note": "Paper-oriented pooled evaluation combines val (32) + test (968) = 1,000 images (250/class). Differs from official TumCCC/E2AD@6df38c7 AD_Dataset which reads test/ only (968 images). val images are used strictly for evaluation, never for training or tuning."
+}

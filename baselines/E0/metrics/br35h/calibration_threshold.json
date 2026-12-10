@@ -1,0 +1,13 @@
+{
+  "checkpoint": "checkpoints/final_checkpoint.pth",
+  "completed_iter": 4000,
+  "calibration_count": 100,
+  "percentile": 95.0,
+  "threshold": 0.2131783939898014,
+  "decision_rule": "anomaly_score >= threshold -> ABNORMAL (1)",
+  "cal_mean": 0.1456056770682335,
+  "cal_std": 0.03489250871561246,
+  "cal_min": 0.09220071136951447,
+  "cal_max": 0.2455841302871704,
+  "cal_flagged_abnormal_count": 5
+}

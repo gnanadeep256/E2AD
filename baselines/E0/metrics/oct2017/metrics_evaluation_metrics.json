@@ -1,0 +1,74 @@
+{
+  "execution_mode": "strict",
+  "evaluation_protocol": "paper_oriented_pooled_val_plus_test_1000",
+  "evaluation_split": "val + test pooled (1,000 images: 250 NORMAL, 250 CNV, 250 DME, 250 DRUSEN)",
+  "source_split_counts": {
+    "val": 32,
+    "test": 968
+  },
+  "protocol_note": "Paper-oriented pooled evaluation protocol (val+test=1,000); differs from official TumCCC/E2AD@6df38c7 test-only loader (968 images). Preserves official checkpoint selection and F1-threshold tuning (leakage disclosed).",
+  "final_checkpoint": {
+    "path": "/kaggle/working/E2AD_OCT2017/checkpoints/final_checkpoint.pth",
+    "iteration": 2000,
+    "metrics": {
+      "eval/num_samples": 1000,
+      "eval/loss": 0.14960791730880738,
+      "eval/AUC": 0.9980586666666666,
+      "eval/AP": 0.9993178322558804,
+      "eval/f1": 0.9919893190921228,
+      "eval/acc": 0.988,
+      "eval/recall": 0.9906666666666667,
+      "eval/precision": 0.9933155080213903,
+      "eval/specificity": 0.98,
+      "eval/threshold": 0.13904693722724915,
+      "eval/AUC_all_1": 0.9976266666666667,
+      "eval/AUC_all_2": 0.9943093333333333,
+      "eval/AUC1": 0.8946026666666667,
+      "eval/AUC2": 0.9888746666666667,
+      "eval/AUC3": 0.9816,
+      "eval/AUC4": 0.89384,
+      "eval/AUC5": 0.9878986666666667,
+      "eval/AUC6": 0.9470293333333334
+    }
+  },
+  "best_checkpoint": {
+    "path": "/kaggle/working/E2AD_OCT2017/checkpoints/best_checkpoint.pth",
+    "iteration": 1900,
+    "metrics": {
+      "eval/num_samples": 1000,
+      "eval/loss": 0.15449869537353517,
+      "eval/AUC": 0.9986933333333334,
+      "eval/AP": 0.9995709183370055,
+      "eval/f1": 0.9926322839919625,
+      "eval/acc": 0.989,
+      "eval/recall": 0.988,
+      "eval/precision": 0.9973082099596231,
+      "eval/specificity": 0.992,
+      "eval/threshold": 0.1442336142063141,
+      "eval/AUC_all_1": 0.9962773333333335,
+      "eval/AUC_all_2": 0.9965173333333334,
+      "eval/AUC1": 0.9192053333333333,
+      "eval/AUC2": 0.9910613333333333,
+      "eval/AUC3": 0.9670666666666666,
+      "eval/AUC4": 0.9047173333333334,
+      "eval/AUC5": 0.9946826666666667,
+      "eval/AUC6": 0.9427946666666664
+    }
+  },
+  "paper_reference_table_1": {
+    "last_iter_5run_mean": {
+      "AUC": 0.9984,
+      "F1": 0.9895,
+      "ACC": 0.9842,
+      "SEN": 0.9904,
+      "SPE": 0.9656
+    },
+    "best_during_training": {
+      "AUC": 0.9989,
+      "F1": 0.9914,
+      "ACC": 0.987,
+      "SEN": 0.9933,
+      "SPE": 0.968
+    }
+  }
+}

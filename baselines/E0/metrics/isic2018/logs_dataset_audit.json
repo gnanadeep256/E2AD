@@ -1,0 +1,64 @@
+{
+  "dataset_root": "/kaggle/input/datasets/gnanadeepthatavarthi/isic-2k18",
+  "actual_counts": {
+    "train_normal": 6705,
+    "test_normal": 123,
+    "test_abnormal": 70,
+    "test_total": 193,
+    "total": 6898
+  },
+  "expected_reference_counts": {
+    "train_normal": 6705,
+    "test_normal": 123,
+    "test_abnormal": 70,
+    "total": 6898
+  },
+  "counts_match_reference": true,
+  "extensions": {
+    ".jpg": 6898
+  },
+  "unsupported_extensions": [],
+  "zero_byte_count": 0,
+  "unreadable_count": 0,
+  "color_modes": {
+    "RGB": 6898
+  },
+  "top_10_dimensions": [
+    [
+      "600x450",
+      6898
+    ]
+  ],
+  "duplicate_filename_across_splits_count": 0,
+  "duplicate_filename_samples": {},
+  "duplicate_sha256_group_count": 2,
+  "cross_split_sha256_duplicate_count": 0,
+  "duplicate_sha256_groups": [
+    {
+      "sha256": "b8b37d24e294c5182a1884741c109d8b3bc58edaa993e8c331bd2a15e3e603e6",
+      "occurrences": [
+        [
+          "train/NORMAL",
+          "ISIC_0024366.jpg"
+        ],
+        [
+          "train/NORMAL",
+          "ISIC_0029861.jpg"
+        ]
+      ]
+    },
+    {
+      "sha256": "b1780747e0ccd3d31652bcf942a0f4bb22af6e058a5dc8b84202e997b7247b8d",
+      "occurrences": [
+        [
+          "train/NORMAL",
+          "ISIC_0024777.jpg"
+        ],
+        [
+          "train/NORMAL",
+          "ISIC_0029938.jpg"
+        ]
+      ]
+    }
+  ]
+}

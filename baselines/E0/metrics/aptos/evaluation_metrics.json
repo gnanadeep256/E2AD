@@ -1,0 +1,26 @@
+{
+  "checkpoint": "checkpoints/final.pth",
+  "iteration": 1200,
+  "execution_mode": "strict",
+  "seed": 0,
+  "num_test_samples": 2662,
+  "num_normal_samples": 805,
+  "num_abnormal_samples": 1857,
+  "threshold_used": 0.28198701441287993,
+  "threshold_source": "calibration_normal_100_95th_percentile",
+  "auroc": 0.975862357305077,
+  "auprc_ap": 0.9885407204952805,
+  "accuracy": 0.9293764087152517,
+  "precision": 0.9712027103331451,
+  "recall_sensitivity": 0.9262250942380184,
+  "specificity": 0.9366459627329192,
+  "f1_score": 0.948180815876516,
+  "confusion_matrix": {
+    "tn": 754,
+    "fp": 51,
+    "fn": 137,
+    "tp": 1720
+  },
+  "auroc_view_orig": 0.9717081916000228,
+  "auroc_view_rot": 0.9712907681861817
+}
