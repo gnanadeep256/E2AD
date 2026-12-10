@@ -508,14 +508,63 @@ def build_medimageinsight_e2ad_encoder(
     )
 
 
+def inspect_davit_training_and_droppath(encoder: MedImageInsightE2ADEncoder) -> dict:
+    """Inspect training mode across DaViT stages, DropPath submodules, and frozen tail modules."""
+    stages = []
+    droppath_modules = []
+    for stage_idx, (conv, block) in enumerate(zip(encoder.davit.convs, encoder.davit.blocks)):
+        expected_train = (stage_idx >= encoder.freeze_first_stages) and bool(encoder.training)
+        dp_in_stage = []
+        for mod_name, submod in block.named_modules():
+            cls_name = type(submod).__name__
+            if "droppath" in cls_name.lower() or "stochasticdepth" in cls_name.lower():
+                entry = {
+                    "stage": stage_idx + 1,
+                    "module": mod_name,
+                    "class": cls_name,
+                    "training": bool(submod.training),
+                    "drop_prob": getattr(submod, "drop_prob", getattr(submod, "p", None)),
+                }
+                dp_in_stage.append(entry)
+                droppath_modules.append(entry)
+        stages.append({
+            "stage": stage_idx + 1,
+            "frozen": stage_idx < encoder.freeze_first_stages,
+            "conv_training": bool(conv.training),
+            "block_training": bool(block.training),
+            "expected_training": expected_train,
+            "droppath_count": len(dp_in_stage),
+            "droppath_active_count": sum(1 for d in dp_in_stage if d["training"]),
+        })
+
+    norms_mod = getattr(encoder.davit, "norms", None)
+    head_mod = getattr(encoder.davit, "head", None)
+    return {
+        "encoder_training": bool(encoder.training),
+        "freeze_first_stages": int(encoder.freeze_first_stages),
+        "stages": stages,
+        "droppath_modules_total": len(droppath_modules),
+        "droppath_active_in_trainable_stages": sum(
+            d["droppath_active_count"] for d in stages if not d["frozen"]
+        ),
+        "droppath_total_in_trainable_stages": sum(
+            d["droppath_count"] for d in stages if not d["frozen"]
+        ),
+        "norms_training": bool(norms_mod.training) if norms_mod is not None else False,
+        "head_training": bool(head_mod.training) if head_mod is not None else False,
+        "droppath_samples": droppath_modules[:12],
+    }
+
+
 @torch.no_grad()
 def audit_medimageinsight_e2ad_encoder(
     encoder: MedImageInsightE2ADEncoder,
     input_size: Union[int, Sequence[int]] = 256,
     batch_size: int = 2,
     device: Optional[torch.device] = None,
+    sample_tensor: Optional[torch.Tensor] = None,
 ) -> dict:
-    """Verify exact 4-stage NCHW shapes, 2D avgpool output, and zero unused trainable parameters."""
+    """Verify genuine 4-stage NCHW shapes (orig + rot180), finite values, pooled E4, and frozen tail."""
     if isinstance(input_size, int):
         input_hw = (int(input_size), int(input_size))
     else:
@@ -524,36 +573,84 @@ def audit_medimageinsight_e2ad_encoder(
     if device is None:
         device = next(encoder.parameters()).device
 
-    was_training = encoder.training
-    encoder.eval()
-    x = torch.zeros(batch_size, 3, input_hw[0], input_hw[1], device=device)
-    _, e1, e2, e3, e4 = encoder(x)
-
     expected = [
         (batch_size, 256, (input_hw[0] + 3) // 4, (input_hw[1] + 3) // 4),
         (batch_size, 512, (input_hw[0] + 7) // 8, (input_hw[1] + 7) // 8),
         (batch_size, 1024, (input_hw[0] + 15) // 16, (input_hw[1] + 15) // 16),
         (batch_size, 2048, (input_hw[0] + 31) // 32, (input_hw[1] + 31) // 32),
     ]
-    actual = [tuple(t.shape) for t in (e1, e2, e3, e4)]
-    if actual != expected:
-        raise AssertionError(f"Unexpected stage shapes: expected={expected}, actual={actual}")
 
-    pooled = encoder.avgpool(e4).flatten(1)
-    if pooled.shape != (batch_size, 2048):
-        raise AssertionError(f"Unexpected pooled E4 shape: {tuple(pooled.shape)}")
+    def _run_one(x_in: torch.Tensor) -> dict:
+        fired_stages: dict[int, tuple] = {}
+        hooks = []
+        for s_idx, blk in enumerate(encoder.davit.blocks):
+            def _make_hook(idx: int):
+                def _hook(_mod, _inp, outp):
+                    tok, hw = outp
+                    fired_stages[idx] = (tuple(tok.shape), (int(hw[0]), int(hw[1])))
+                return _hook
+            hooks.append(blk.register_forward_hook(_make_hook(s_idx)))
+        try:
+            _, e1, e2, e3, e4 = encoder(x_in)
+        finally:
+            for h in hooks:
+                h.remove()
+
+        if len(fired_stages) != 4:
+            raise AssertionError(f"Expected all 4 DaViT blocks to execute, fired={sorted(fired_stages)}")
+
+        actual = [tuple(t.shape) for t in (e1, e2, e3, e4)]
+        if actual != expected:
+            raise AssertionError(f"Unexpected stage shapes: expected={expected}, actual={actual}")
+
+        for idx, t in enumerate((e1, e2, e3, e4)):
+            if not torch.isfinite(t).all():
+                raise AssertionError(f"Non-finite values detected in stage E{idx + 1}")
+            exp_hw = (expected[idx][2], expected[idx][3])
+            if fired_stages[idx][1] != exp_hw:
+                raise AssertionError(
+                    f"DaViT block {idx + 1} native spatial size {fired_stages[idx][1]} != {exp_hw}"
+                )
+
+        pooled = encoder.avgpool(e4).flatten(1)
+        if pooled.shape != (batch_size, 2048) or not torch.isfinite(pooled).all():
+            raise AssertionError(f"Invalid pooled E4 shape/values: {tuple(pooled.shape)}")
+
+        return {
+            "input_shape": tuple(x_in.shape),
+            "feature_shapes": actual,
+            "pooled_e4_shape": tuple(pooled.shape),
+            "all_finite": True,
+            "native_block_spatial_sizes": [fired_stages[i][1] for i in range(4)],
+        }
+
+    was_training = encoder.training
+    encoder.eval()
+    try:
+        x_syn = torch.zeros(batch_size, 3, input_hw[0], input_hw[1], device=device)
+        syn_orig = _run_one(x_syn)
+        syn_rot = _run_one(torch.rot90(x_syn, 2, (2, 3)))
+        real_orig = real_rot = None
+        if sample_tensor is not None:
+            x_real = sample_tensor[:batch_size].to(device)
+            real_orig = _run_one(x_real)
+            real_rot = _run_one(torch.rot90(x_real, 2, (2, 3)))
+    finally:
+        if was_training:
+            encoder.train()
 
     param_report = encoder.stage_parameter_report()
     if param_report["unused_norms_trainable"] != 0 or param_report["unused_head_trainable"] != 0:
         raise AssertionError(f"Unused DaViT modules remained trainable: {param_report}")
 
-    if was_training:
-        encoder.train()
-
     return {
-        "input_shape": tuple(x.shape),
-        "feature_shapes": actual,
-        "pooled_e4_shape": tuple(pooled.shape),
+        "input_shape": syn_orig["input_shape"],
+        "feature_shapes": syn_orig["feature_shapes"],
+        "pooled_e4_shape": syn_orig["pooled_e4_shape"],
+        "synthetic_orig": syn_orig,
+        "synthetic_rot180": syn_rot,
+        "real_orig": real_orig,
+        "real_rot180": real_rot,
         "resolved_revision": encoder.resolved_revision,
         "resolved_checkpoint_revision": getattr(encoder, "resolved_checkpoint_revision", HF_CHECKPOINT_REVISION),
         "param_report": param_report,
@@ -576,5 +673,6 @@ __all__ = [
     "resolve_snapshot_revision",
     "load_vision_weights_into_davit",
     "build_medimageinsight_e2ad_encoder",
+    "inspect_davit_training_and_droppath",
     "audit_medimageinsight_e2ad_encoder",
 ]

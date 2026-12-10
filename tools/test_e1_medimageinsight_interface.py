@@ -436,21 +436,39 @@ def test_medimageinsight_interface_on_snapshot(snapshot_root: Path, use_fake_saf
             assert not torch.equal(p_before, m.edc_encoder.first_trainable_parameter().detach())
             assert not torch.equal(d_before, m.edc_decoder_1.layer1[0].conv1.weight.detach())
 
-            preflight_res = run_e1_notebook_preflight(
-                input_size=inp_size,
-                bn_pretrain=bn_flag,
-                lr_decoder=5e-4,
-                lr_encoder=1e-5,
-                weight_decay=1e-4,
-                grad_clip=1.0,
-                snapshot_root=str(snapshot_root),
-                pretrained=True,
-                freeze_first_stages=0,
-                gradient_checkpointing=True,
-                target_global_bs=32,
-                use_amp=False,
-            )
-            assert preflight_res["passed_micro"] is True
+            with tempfile.TemporaryDirectory() as tmp_json_dir:
+                json_out = Path(tmp_json_dir) / "oct2017_e1_preflight.json"
+                real_sample = torch.randn(2, 3, inp_size, inp_size)
+                preflight_res = run_e1_notebook_preflight(
+                    input_size=inp_size,
+                    bn_pretrain=bn_flag,
+                    lr_decoder=5e-4,
+                    lr_encoder=1e-5,
+                    weight_decay=1e-4,
+                    grad_clip=1.0,
+                    snapshot_root=str(snapshot_root),
+                    pretrained=True,
+                    freeze_first_stages=0,
+                    gradient_checkpointing=True,
+                    target_global_bs=32,
+                    use_amp=False,
+                    sample_batch_fn=lambda bs: real_sample[:bs],
+                    git_provenance={"branch": "research/e1-medimageinsight", "head_commit": "7f70556a418e02f64da096cb98b9ca60785ff928"},
+                    gate_audit={"run_training_flag_before_preflight": False, "e1_isolated_output_dir": True},
+                    output_json_paths=[str(json_out)],
+                )
+                assert preflight_res["passed_micro"] is True
+                assert preflight_res["stage_audit"]["real_orig"]["all_finite"] is True
+                assert preflight_res["stage_audit"]["real_rot180"]["all_finite"] is True
+                assert preflight_res["forward_losses"]["p1_to_p6_finite"] is True
+                assert preflight_res["forward_losses"]["equation_abs_diff"] < 1e-5
+                dp = preflight_res["droppath_training_checks"]
+                assert dp["droppath_active_in_trainable_stages"] == dp["droppath_total_in_trainable_stages"] > 0
+                assert dp["norms_training"] is False and dp["head_training"] is False
+                assert preflight_res["optimizer_coverage"]["frozen_tail_in_optimizer"] == 0
+                assert preflight_res["optimizer_step_weight_changes"]["encoder_updated"] is True
+                assert preflight_res["optimizer_step_weight_changes"]["decoder_updated"] is True
+                assert json_out.is_file() and json.loads(json_out.read_text(encoding="utf-8"))["checkpoint_sha256"] == HF_CHECKPOINT_SHA256
             print(
                 f"[PASS] E1 E2AD Interface ({inp_size}x{inp_size}, bn_pretrain={bn_flag}) | "
                 f"amap={tuple(out['p_all_1'].shape)} | stages={len(stage_grads)} | dec/sa={len(mod_grads)}"
@@ -596,6 +614,74 @@ def test_gitignore_and_baseline_preservation() -> None:
     print(f"[PASS] .gitignore ({len(protected_samples)} ignored + datasets/*.py trackable) & baseline safety checks")
 
 
+def test_bootstrap_provenance_guards() -> None:
+    """Execute Cell 4's _verify_and_sync_e1_git_repo directly to confirm stale/wrong repos fail loudly."""
+    oct_nb = json.loads((REPO_ROOT / "notebooks" / "OCT2017_E1_MedImageInsight.ipynb").read_text(encoding="utf-8"))
+    cell4_src = "".join(oct_nb["cells"][4]["source"])
+    assert "oct2017_e1_preflight.json" in "".join(oct_nb["cells"][26]["source"])
+    assert "verify_checkpoint_hash" in "".join(oct_nb["cells"][17]["source"])
+
+    start = cell4_src.index("EXPECTED_E1_REMOTE_SLUG =")
+    end = cell4_src.index("def _bootstrap_e2ad_e1_repo")
+    ns = {"os": os}
+    exec(cell4_src[start:end], ns)
+    verify_fn = ns["_verify_and_sync_e1_git_repo"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = Path(tmp)
+        # 1. Missing .git must fail
+        non_git = tdir / "non_git"
+        non_git.mkdir()
+        try:
+            verify_fn(str(non_git), try_fetch=False)
+            raise AssertionError("Non-git repo must fail")
+        except RuntimeError:
+            pass
+
+        # 2. Wrong origin remote must fail
+        bad_remote = tdir / "bad_remote"
+        subprocess.run(["git", "init", str(bad_remote)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(bad_remote), "remote", "add", "origin", "https://github.com/other/wrong.git"], check=True)
+        (bad_remote / "models").mkdir()
+        (bad_remote / "models" / "medimageinsight_e2ad.py").write_text("# stub", encoding="utf-8")
+        try:
+            verify_fn(str(bad_remote), try_fetch=False)
+            raise AssertionError("Wrong remote origin must fail")
+        except RuntimeError:
+            pass
+
+        # 3. Matching origin remote but dirty tree / wrong ancestor must fail
+        subprocess.run(["git", "-C", str(bad_remote), "remote", "set-url", "origin", "https://github.com/gnanadeep256/E2AD.git"], check=True)
+        try:
+            verify_fn(str(bad_remote), try_fetch=False)
+            raise AssertionError("Dirty repo must fail")
+        except RuntimeError:
+            pass
+
+        subprocess.run(["git", "-C", str(bad_remote), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(bad_remote), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(bad_remote), "checkout", "-b", "research/e1-medimageinsight"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(bad_remote), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(bad_remote), "commit", "-m", "unrelated history"], check=True, capture_output=True)
+        try:
+            verify_fn(str(bad_remote), try_fetch=False)
+            raise AssertionError("Commit lacking anchor ancestor must fail")
+        except RuntimeError:
+            pass
+
+        # 4. Isolated copy of REPO_ROOT .git (clean tree, real anchor commit present) must pass!
+        import shutil
+        good_clone = tdir / "good_e2ad"
+        good_clone.mkdir()
+        shutil.copytree(REPO_ROOT / ".git", good_clone / ".git")
+        subprocess.run(["git", "-C", str(good_clone), "reset", "--hard", "research/e1-medimageinsight"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(good_clone), "remote", "set-url", "origin", "https://github.com/gnanadeep256/E2AD.git"], check=True)
+        prov = verify_fn(str(good_clone), try_fetch=False)
+        assert prov["provenance_verified"] is True and prov["branch"] == "research/e1-medimageinsight"
+
+    print("[PASS] Hardened _bootstrap_e2ad_e1_repo provenance checks (rejects non-git/wrong-remote/dirty/stale, accepts verified descendant)")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--snapshot-root", type=str, default=os.environ.get("E2AD_MII_SNAPSHOT_ROOT"))
@@ -604,6 +690,7 @@ def main():
     test_python_syntax()
     test_immutable_revisions_and_digest()
     test_e1_notebooks_structure()
+    test_bootstrap_provenance_guards()
     test_e0_baselines_and_provenance()
     test_resnet50_backwards_compatibility()
 
