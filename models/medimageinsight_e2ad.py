@@ -28,9 +28,12 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 import logging
+import os
 import sys
 import types
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence, Tuple, Union
 
@@ -53,32 +56,35 @@ UPSTREAM_DAVIT_RELATIVE_PATH = "MedImageInsight/ImageEncoder/davit_v1.py"
 UPSTREAM_REGISTRY_RELATIVE_PATH = "MedImageInsight/ImageEncoder/registry.py"
 
 EXPECTED_CHANNELS: Tuple[int, int, int, int] = (256, 512, 1024, 2048)
+_UNSET = object()
 
 
 def verify_checkpoint_digest(
     checkpoint_path: Union[str, Path],
-    expected_sha256: str = HF_CHECKPOINT_SHA256,
-    expected_size: Optional[int] = HF_CHECKPOINT_SIZE_BYTES,
+    expected_sha256: Any = _UNSET,
+    expected_size: Any = _UNSET,
 ) -> dict:
     """Verify exact size and SHA-256 digest of the SafeTensors vision checkpoint."""
+    exp_sha = HF_CHECKPOINT_SHA256 if expected_sha256 is _UNSET else expected_sha256
+    exp_sz = HF_CHECKPOINT_SIZE_BYTES if expected_size is _UNSET else expected_size
     p = Path(checkpoint_path)
     if not p.is_file():
         raise FileNotFoundError(f"MedImageInsight checkpoint missing: {p}")
     actual_size = p.stat().st_size
-    if expected_size is not None and actual_size != int(expected_size):
+    if exp_sz is not None and actual_size != int(exp_sz):
         raise RuntimeError(
             f"MedImageInsight checkpoint size mismatch at {p}: "
-            f"actual={actual_size} != expected={expected_size}."
+            f"actual={actual_size} != expected={exp_sz}."
         )
     h = hashlib.sha256()
     with p.open("rb") as f:
         for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
             h.update(chunk)
     actual_sha256 = h.hexdigest()
-    if expected_sha256 and actual_sha256.lower() != expected_sha256.lower():
+    if exp_sha and actual_sha256.lower() != str(exp_sha).lower():
         raise RuntimeError(
             f"MedImageInsight checkpoint SHA-256 mismatch at {p}: "
-            f"actual={actual_sha256} != expected={expected_sha256}."
+            f"actual={actual_sha256} != expected={exp_sha}."
         )
     return {
         "checkpoint": str(p),
@@ -89,55 +95,186 @@ def verify_checkpoint_digest(
     }
 
 
+def _find_cached_snapshot_dir(cache_dir: Optional[str], revision: str) -> Optional[Path]:
+    """Locate an existing local Hugging Face snapshot directory without network access."""
+    hub_sub = Path("models--" + HF_REPO_ID.replace("/", "--")) / "snapshots" / str(revision)
+    roots = [
+        cache_dir,
+        os.environ.get("HF_HUB_CACHE"),
+        os.environ.get("HUGGINGFACE_HUB_CACHE"),
+        os.path.join(os.environ["HF_HOME"], "hub") if os.environ.get("HF_HOME") else None,
+        os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub"),
+    ]
+    seen: set[str] = set()
+    for root in roots:
+        if not root:
+            continue
+        for candidate in (Path(root) / hub_sub, Path(root) / "hub" / hub_sub):
+            key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+def _required_snapshot_paths(snapshot_root: Union[str, Path]) -> list[Path]:
+    base = Path(snapshot_root)
+    return [
+        base / CONFIG_RELATIVE_PATH,
+        base / WEIGHTS_RELATIVE_PATH,
+        base / UPSTREAM_DAVIT_RELATIVE_PATH,
+        base / UPSTREAM_REGISTRY_RELATIVE_PATH,
+    ]
+
+
+def _prepare_medimageinsight_assets_impl(
+    cache_dir: Optional[str] = None,
+    revision: str = HF_REVISION,
+    force_download: bool = False,
+    verify_checkpoint_hash: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """Reuse or download config, DaViT source, registry, and SafeTensors weights at pinned revision."""
+    if not revision or len(str(revision)) < 40:
+        raise ValueError(
+            f"MedImageInsight HF revision must be an immutable 40-char commit SHA, got {revision!r}."
+        )
+
+    cache_status = "DOWNLOADED_FRESH"
+    local_dir: Optional[str] = None
+    digest_info: Optional[dict[str, Any]] = None
+
+    if not force_download:
+        cached_snap = _find_cached_snapshot_dir(cache_dir, revision)
+        if cached_snap is not None:
+            weights_p = cached_snap / WEIGHTS_RELATIVE_PATH
+            if weights_p.is_file() and verify_checkpoint_hash:
+                # Reject corrupt or mismatched cached checkpoints immediately rather than masking them.
+                digest_info = verify_checkpoint_digest(weights_p)
+            if all(p.is_file() for p in _required_snapshot_paths(cached_snap)):
+                local_dir = str(cached_snap)
+                cache_status = "REUSED_EXISTING_CACHE"
+
+    if local_dir is None:
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError as exc:
+            raise ImportError(
+                "huggingface_hub is required. Install requirements_e1_medimageinsight.txt first."
+            ) from exc
+
+        allow_patterns = [
+            CONFIG_RELATIVE_PATH,
+            WEIGHTS_RELATIVE_PATH,
+            UPSTREAM_DAVIT_RELATIVE_PATH,
+            UPSTREAM_REGISTRY_RELATIVE_PATH,
+        ]
+        kwargs: dict[str, Any] = {
+            "repo_id": HF_REPO_ID,
+            "revision": revision,
+            "allow_patterns": allow_patterns,
+            "force_download": force_download,
+        }
+        if cache_dir:
+            kwargs["cache_dir"] = cache_dir
+
+        if not force_download:
+            try:
+                offline_dir = snapshot_download(**kwargs, local_files_only=True)
+                offline_weights = Path(offline_dir) / WEIGHTS_RELATIVE_PATH
+                if offline_weights.is_file() and verify_checkpoint_hash:
+                    digest_info = verify_checkpoint_digest(offline_weights)
+                if all(p.is_file() for p in _required_snapshot_paths(offline_dir)):
+                    local_dir = offline_dir
+                    cache_status = "REUSED_EXISTING_CACHE"
+            except RuntimeError:
+                raise
+            except Exception:
+                local_dir = None
+
+        if local_dir is None:
+            local_dir = snapshot_download(**kwargs, local_files_only=False)
+            cache_status = "DOWNLOADED_FRESH"
+
+    required = _required_snapshot_paths(local_dir)
+    missing = [str(p) for p in required if not p.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "MedImageInsight snapshot is incomplete. Missing: " + ", ".join(missing)
+        )
+
+    weights_path = Path(local_dir) / WEIGHTS_RELATIVE_PATH
+    if verify_checkpoint_hash and digest_info is None:
+        digest_info = verify_checkpoint_digest(weights_path)
+
+    resolved_rev = resolve_snapshot_revision(local_dir)
+    if resolved_rev != str(revision):
+        raise RuntimeError(
+            f"MedImageInsight snapshot revision mismatch: expected={revision}, actual={resolved_rev} ({local_dir})."
+        )
+
+    actual_size = int(weights_path.stat().st_size)
+    report: dict[str, Any] = {
+        "repo_id": HF_REPO_ID,
+        "revision": str(revision),
+        "resolved_snapshot_revision": resolved_rev,
+        "checkpoint_relative_path": WEIGHTS_RELATIVE_PATH,
+        "checkpoint_path": str(weights_path),
+        "snapshot_root": str(local_dir),
+        "cache_status": cache_status,
+        "expected_size_bytes": HF_CHECKPOINT_SIZE_BYTES,
+        "actual_size_bytes": actual_size,
+        "expected_sha256": HF_CHECKPOINT_SHA256,
+        "actual_sha256": digest_info["sha256"] if digest_info else None,
+        "checkpoint_revision": digest_info["checkpoint_revision"] if digest_info else HF_CHECKPOINT_REVISION,
+        "blob_oid": HF_CHECKPOINT_BLOB_OID,
+        "digest_verified": bool(digest_info is not None),
+        "requires_hf_token": False,
+        "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    LOGGER.info("MedImageInsight assets ready (%s) under %s (rev=%s)", cache_status, local_dir, revision)
+    return local_dir, report
+
+
 def prepare_medimageinsight_assets(
     cache_dir: Optional[str] = None,
     revision: str = HF_REVISION,
     force_download: bool = False,
     verify_checkpoint_hash: bool = True,
 ) -> str:
-    """Download config, DaViT source, registry, and SafeTensors vision weights at pinned revision."""
-    if not revision or len(str(revision)) < 40:
-        raise ValueError(
-            f"MedImageInsight HF revision must be an immutable 40-char commit SHA, got {revision!r}."
-        )
-    try:
-        from huggingface_hub import snapshot_download
-    except ImportError as exc:
-        raise ImportError(
-            "huggingface_hub is required. Install requirements_e1_medimageinsight.txt first."
-        ) from exc
-
-    allow_patterns = [
-        CONFIG_RELATIVE_PATH,
-        WEIGHTS_RELATIVE_PATH,
-        UPSTREAM_DAVIT_RELATIVE_PATH,
-        UPSTREAM_REGISTRY_RELATIVE_PATH,
-    ]
-    kwargs: dict[str, Any] = {
-        "repo_id": HF_REPO_ID,
-        "revision": revision,
-        "allow_patterns": allow_patterns,
-        "force_download": force_download,
-    }
-    if cache_dir:
-        kwargs["cache_dir"] = cache_dir
-
-    local_dir = snapshot_download(**kwargs)
-    required = [
-        Path(local_dir) / CONFIG_RELATIVE_PATH,
-        Path(local_dir) / WEIGHTS_RELATIVE_PATH,
-        Path(local_dir) / UPSTREAM_DAVIT_RELATIVE_PATH,
-        Path(local_dir) / UPSTREAM_REGISTRY_RELATIVE_PATH,
-    ]
-    missing = [str(p) for p in required if not p.is_file()]
-    if missing:
-        raise FileNotFoundError(
-            "MedImageInsight snapshot is incomplete. Missing: " + ", ".join(missing)
-        )
-    if verify_checkpoint_hash:
-        verify_checkpoint_digest(Path(local_dir) / WEIGHTS_RELATIVE_PATH)
-    LOGGER.info("MedImageInsight assets ready under %s (rev=%s)", local_dir, revision)
+    """Download or reuse config, DaViT source, registry, and SafeTensors vision weights at pinned revision."""
+    local_dir, _ = _prepare_medimageinsight_assets_impl(
+        cache_dir=cache_dir,
+        revision=revision,
+        force_download=force_download,
+        verify_checkpoint_hash=verify_checkpoint_hash,
+    )
     return local_dir
+
+
+def prepare_verified_medimageinsight_cache(
+    cache_dir: Optional[str] = None,
+    revision: str = HF_REVISION,
+    force_download: bool = False,
+    verify_checkpoint_hash: bool = True,
+    manifest_path: Optional[Union[str, Path]] = None,
+) -> dict[str, Any]:
+    """Reuse or download verified MedImageInsight assets and atomically persist a cache manifest JSON."""
+    local_dir, report = _prepare_medimageinsight_assets_impl(
+        cache_dir=cache_dir,
+        revision=revision,
+        force_download=force_download,
+        verify_checkpoint_hash=verify_checkpoint_hash,
+    )
+    if manifest_path is not None:
+        mpath = Path(manifest_path)
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        report["manifest_path"] = str(mpath)
+        tmp_p = Path(str(mpath) + ".tmp")
+        tmp_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        os.replace(tmp_p, mpath)
+    return report
 
 
 def resolve_snapshot_revision(snapshot_root: Union[str, Path]) -> str:
@@ -670,6 +807,7 @@ __all__ = [
     "MedImageInsightE2ADEEncoder",
     "verify_checkpoint_digest",
     "prepare_medimageinsight_assets",
+    "prepare_verified_medimageinsight_cache",
     "resolve_snapshot_revision",
     "load_vision_weights_into_davit",
     "build_medimageinsight_e2ad_encoder",
