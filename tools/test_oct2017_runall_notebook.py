@@ -862,6 +862,52 @@ def test_10_disk_budget_zip_filters_and_e0_safety(cells: list[dict]) -> None:
     print("[PASS] Test 10: Disk-budget guard, ZIP include/exclude filters, and E0/source immutability verified")
 
 
+def test_11_bootstrap_stale_same_repo_eviction(cells: list[dict]) -> None:
+    """Verify Cell 4 unconditionally evicts stale cached modules even from the same repo path."""
+    c4_src = "".join(cells[4]["source"])
+    # Extract everything from `_bootstrap_e2ad_e1_repo` definition through its module-eviction block
+    bootstrap_block = c4_src.split("def _bootstrap_e2ad_e1_repo(")[1].split("GIT_PROVENANCE = _bootstrap_e2ad_e1_repo()")[0]
+    fn_code = "def _bootstrap_e2ad_e1_repo(" + bootstrap_block
+
+    fake_stale = types.ModuleType("models.medimageinsight_e2ad")
+    fake_stale.__file__ = str(REPO_ROOT / "models" / "medimageinsight_e2ad.py")
+    assert not hasattr(fake_stale, "prepare_verified_medimageinsight_cache")
+
+    ns: dict = {
+        "__builtins__": __builtins__,
+        "os": os,
+        "sys": sys,
+        "importlib": __import__("importlib"),
+        "WORKING_BASE": str(REPO_ROOT.parent),
+        "EXPECTED_E1_BRANCH": "research/e1-medimageinsight",
+        "EXPECTED_E1_ANCHOR_COMMIT": "06f984e60141f900ca9561ced8bfabec961b05ec",
+        "_verify_and_sync_e1_git_repo": lambda chosen, **kw: {
+            "repo_dir": str(REPO_ROOT),
+            "remote_url": "https://github.com/gnanadeep256/E2AD.git",
+            "branch": "research/e1-medimageinsight",
+            "head_commit": "06f984e60141f900ca9561ced8bfabec961b05ec",
+            "provenance_verified": True,
+        },
+    }
+    exec(compile(fn_code, "cell4_bootstrap", "exec"), ns)
+
+    pkg_stubs = {
+        pkg: types.ModuleType(pkg)
+        for pkg in ("einops", "timm", "mup", "yaml", "safetensors", "huggingface_hub")
+    }
+    pkg_stubs["models.medimageinsight_e2ad"] = fake_stale
+
+    with mock.patch.dict(sys.modules, pkg_stubs):
+        prov = ns["_bootstrap_e2ad_e1_repo"]()
+        assert prov["provenance_verified"] is True
+        import importlib
+        reloaded = importlib.import_module("models.medimageinsight_e2ad")
+        assert hasattr(reloaded, "prepare_verified_medimageinsight_cache")
+        from models.medimageinsight_e2ad import prepare_verified_medimageinsight_cache as _fn
+        assert callable(_fn)
+    print("[PASS] Test 11: Cell 4 unconditionally evicts stale same-path sys.modules cache after repo sync")
+
+
 def main() -> None:
     cells = test_1_and_2_notebook_json_and_compile()
     test_3_execution_order_and_undefined_names(cells)
@@ -871,6 +917,7 @@ def main() -> None:
     test_7_nested_discovery_and_restartable_disk_cache(cells)
     test_8_and_9_grad_accum_and_auto_resume_policies(cells)
     test_10_disk_budget_zip_filters_and_e0_safety(cells)
+    test_11_bootstrap_stale_same_repo_eviction(cells)
     print("[ALL OCT2017 RUN-ALL NOTEBOOK TESTS PASSED]")
 
 
