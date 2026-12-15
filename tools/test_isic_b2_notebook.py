@@ -355,8 +355,16 @@ def test_5_live_cpu_architecture_grads_step_and_gate(cells: list[dict]) -> None:
             ns = {
                 "__builtins__": __builtins__,
                 "os": os,
+                "sys": sys,
+                "traceback": __import__("traceback"),
                 "gc": gc,
                 "math": math,
+                "Any": __import__("typing").Any,
+                "Dict": __import__("typing").Dict,
+                "List": __import__("typing").List,
+                "Optional": __import__("typing").Optional,
+                "Tuple": __import__("typing").Tuple,
+                "Type": __import__("typing").Type,
                 "torch": torch,
                 "nn": nn,
                 "F": F,
@@ -419,11 +427,64 @@ def test_5_live_cpu_architecture_grads_step_and_gate(cells: list[dict]) -> None:
             assert abs(sch_test.get_last_lr()[0] - 1e-6 * (1.0 / 20.0)) < 1e-12
             assert abs(sch_test.lr_lambdas[0](19) - 1.0) < 1e-9
             assert abs(sch_test.lr_lambdas[0](399) - 0.10) < 1e-9
+            # Verify CPU FP32 AdamW offload wrapper & sub-block gradient checkpointing on multi-child stage
+            p_e4_idx = next(idx for idx, p in enumerate(ns["_audit_m"].edc_encoder.davit.blocks[3].parameters()) if p.requires_grad)
+            m_off = ns["build_e2ad_b2_model"](pretrained_encoder=False, verify_hash=False)
+            opt_off = ns["get_b2_optimizer"](m_off, offload_to_cpu=True)
+            sch_off = ns["get_b2_warmup_cosine_scheduler"](opt_off, 20, 400, 0.10)
+            p_e4_before = list(m_off.edc_encoder.davit.blocks[3].parameters())[p_e4_idx].detach().clone()
+            p_d1_before = m_off.edc_decoder_1.layer1[0].conv1.weight.detach().clone()
+            opt_off.zero_grad(set_to_none=True)
+            for _micro in range(2):
+                out_off = m_off(torch.randn(2, 3, 224, 224))
+                (out_off["loss"].mean() / 2.0).backward()
+                opt_off.accumulate_micro_grads()
+            assert all(p.grad is None for p in m_off.parameters() if p.requires_grad)
+            gn_off = ns["compute_b2_stage_grad_norms"](m_off, opt_off)
+            assert gn_off["e4"] > 0.0 and gn_off["edc_decoder_1"] > 0.0 and gn_off["sasc_all"] > 0.0
+            opt_off.step()
+            opt_off.push_to_gpu_params()
+            sch_off.step()
+            p_e4_after = list(m_off.edc_encoder.davit.blocks[3].parameters())[p_e4_idx].detach()
+            assert not torch.equal(p_e4_before, p_e4_after)
+            assert not torch.equal(p_d1_before, m_off.edc_decoder_1.layer1[0].conv1.weight.detach())
+            sd_off = opt_off.state_dict()
+            opt_off2 = ns["get_b2_optimizer"](m_off, offload_to_cpu=True)
+            opt_off2.load_state_dict(sd_off)
+            opt_off2.sync_from_gpu_params()
+            del m_off, opt_off, sch_off, opt_off2, p_e4_before, p_e4_after, p_d1_before, out_off, sd_off, gn_off
+
             del opt_test, sch_test
 
-            # Run Cell 32 (Real 8x gradient checkpointing call verification + eval 0 calls)
+            # Run Cell 32 (Real 8x gradient checkpointing call verification + eval 0 calls + sub-block stage test)
             exec(compile("".join(cells[32]["source"]), "c32", "exec"), ns)
             assert ns["GRAD_CKPT_AUDIT"]["train"] == 8 and ns["GRAD_CKPT_AUDIT"]["eval"] == 0
+
+            class _TupleSequential(nn.Sequential):
+                def forward(self, *inputs):
+                    for module in self._modules.values():
+                        inputs = module(*inputs)
+                    return inputs
+
+            class _PassthroughSubBlock(nn.Module):
+                def __init__(self, dim: int):
+                    super().__init__()
+                    self.scale = nn.Parameter(torch.ones(1, 1, dim))
+
+                def forward(self, tokens: torch.Tensor, sz):
+                    return tokens * self.scale, sz
+
+            m_sub = ns["build_e2ad_b2_model"](pretrained_encoder=False, verify_hash=False)
+            m_sub.edc_encoder.davit.blocks[2] = _TupleSequential(
+                m_sub.edc_encoder.davit.blocks[2],
+                _PassthroughSubBlock(1024),
+            )
+            sub_stages = ns["_maybe_enable_davit_subblock_ckpt"](m_sub.edc_encoder)
+            assert sub_stages == (2,), f"Expected stage 2 subblock checkpointing, got {sub_stages}"
+            assert type(m_sub.edc_encoder).__name__.startswith("_SubBlockCkpt_")
+            sub_audit = ns["verify_b2_gradient_checkpointing"](m_sub)
+            assert sub_audit["train"] == 10 and sub_audit["eval"] == 0, f"Unexpected subblock ckpt audit: {sub_audit}"
+            del m_sub, sub_stages, sub_audit
 
             # Run Cell 34 (AMP setup helpers)
             exec(compile("".join(cells[34]["source"]), "c34", "exec"), ns)
@@ -451,9 +512,47 @@ def test_5_live_cpu_architecture_grads_step_and_gate(cells: list[dict]) -> None:
             with mock.patch("torch.cuda.is_available", return_value=True), mock.patch("torch.cuda.device_count", return_value=1), mock.patch("torch.cuda.reset_peak_memory_stats"), mock.patch("torch.cuda.empty_cache"):
                 pf_res = pf_ns["run_b2_memory_and_disk_preflight"]()
             assert pf_res["all_checks_passed"] is True
+            assert pf_res["selected_tier"] == "Tier1_SingleGPU_GPUOpt"
             assert pf_res["train_probes"][0]["batch_size"] == 4 and pf_res["train_probes"][0]["status"] == "LOW_HEADROOM"
-            assert pf_res["selected_micro_batch_size"] == 2 and pf_res["selected_grad_accum_steps"] == 2
+            assert pf_res["selected_micro_batch_size"] == 2 and pf_res["selected_grad_accum_steps"] == 2 and pf_res["selected_optimizer_offload"] is False
             del pf_ns, pf_res
+
+            # Verify 3-tier fallback: Tier1 DP -> Tier2 SingleGPU -> Tier3 DP + CPU FP32 AdamW Offload
+            pf_ns3 = {
+                **ns,
+                "shutil": __import__("shutil"),
+                "ACTIVE_DATASETS": {"train": [0] * 8, "calibration": [0] * 4, "test": [0] * 4},
+                "build_resumable_train_loader": lambda *a, micro_batch_size=4, **kw: ([(None, torch.randn(micro_batch_size, 3, 224, 224), torch.zeros(micro_batch_size), [f"tr_{i}.png" for i in range(micro_batch_size)], ["NORMAL"] * micro_batch_size)], None),
+                "get_eval_loader": lambda dset, batch_size=2: [(None, torch.randn(min(batch_size, len(dset)), 3, 224, 224), torch.zeros(min(batch_size, len(dset))), ["ev.png"] * min(batch_size, len(dset)), ["NORMAL"] * min(batch_size, len(dset)))],
+                "wrap_model_for_devices": lambda m, force_single_gpu=False: (m, torch.device("cpu"), [0] if force_single_gpu else [0, 1]),
+                "make_b2_amp_helpers": lambda *a, **kw: (None, nullcontext),
+                "EFFECTIVE_BATCH_SIZE": 4,
+                "MICRO_BATCH_CANDIDATES": [4],
+                "EVAL_CANDIDATE_BATCHES": [2],
+                "MIN_REQUIRED_DISK_GB": 0.0,
+                "GPU_COUNT": 2,
+                "MEM_INFO": {"effective_available_ram_gb": 16.0},
+                "cfg": types.SimpleNamespace(**{**ns["CONFIG"], "require_cuda_for_full_training": False, "effective_batch_size": 4, "preflight_min_vram_headroom_mb": 1024.0}),
+            }
+            exec(compile(c36_defs, "c36_defs_t3", "exec"), pf_ns3)
+            t3_peaks = iter([14600.0, 14500.0, 9000.0, 4000.0])
+
+            def _t3_mem_stats():
+                pk = next(t3_peaks)
+                return [
+                    {"gpu": 0, "name": "Tesla T4", "alloc_mb": 7500.0, "reserved_mb": 8500.0, "peak_mb": pk, "free_mb": 14911.0 - pk, "total_mb": 14911.0},
+                    {"gpu": 1, "name": "Tesla T4", "alloc_mb": 6500.0, "reserved_mb": 7500.0, "peak_mb": pk - 500.0, "free_mb": 14911.0 - (pk - 500.0), "total_mb": 14911.0},
+                ]
+
+            pf_ns3["get_gpu_mem_stats"] = _t3_mem_stats
+            with mock.patch("torch.cuda.is_available", return_value=True), mock.patch("torch.cuda.device_count", return_value=2), mock.patch("torch.cuda.reset_peak_memory_stats"), mock.patch("torch.cuda.empty_cache"):
+                pf_t3 = pf_ns3["run_b2_memory_and_disk_preflight"]()
+            assert pf_t3["all_checks_passed"] is True
+            assert pf_t3["selected_tier"] == "Tier3_DP_CPUOffloadAdamW"
+            assert pf_t3["selected_optimizer_offload"] is True
+            assert pf_t3["train_probes"][2]["per_gpu_batch_size"] == 2
+            assert pf_t3["selected_micro_batch_size"] == 4
+            del pf_ns3, pf_t3
             gc.collect()
 
             # Supply synthetic batches + mock successful preflight report to test Cells 38, 40, 42
@@ -529,6 +628,8 @@ def test_6_compact_checkpoint_roundtrip_and_auto_resume(cells: list[dict]) -> No
             ns = {
                 "__builtins__": __builtins__,
                 "os": os,
+                "sys": sys,
+                "traceback": __import__("traceback"),
                 "gc": gc,
                 "csv": __import__("csv"),
                 "json": json,
@@ -546,7 +647,11 @@ def test_6_compact_checkpoint_roundtrip_and_auto_resume(cells: list[dict]) -> No
                 "nullcontext": nullcontext,
                 "SimpleNamespace": types.SimpleNamespace,
                 "Any": __import__("typing").Any,
+                "Dict": __import__("typing").Dict,
+                "List": __import__("typing").List,
                 "Optional": __import__("typing").Optional,
+                "Tuple": __import__("typing").Tuple,
+                "Type": __import__("typing").Type,
                 "E2AD": E2AD,
                 "SA": SA,
                 "ResNetDecoder_SC": ResNetDecoder_SC,
@@ -733,6 +838,7 @@ def test_7_end_to_end_synthetic_grad_accum_and_resume_pipeline(cells: list[dict]
                     "random": __import__("random"),
                     "shutil": __import__("shutil"),
                     "time": __import__("time"),
+                    "traceback": __import__("traceback"),
                     "zipfile": zipfile,
                     "Counter": __import__("collections").Counter,
                     "nullcontext": nullcontext,
