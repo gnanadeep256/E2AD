@@ -25,6 +25,7 @@ import ast
 import builtins
 import gc
 import importlib
+import io
 import json
 import math
 import os
@@ -72,6 +73,81 @@ from tools.test_isic_b1_notebook import (  # noqa: E402
     _write_syn_rgb,
 )
 from tools.test_oct2017_runall_notebook import _CellTopLevelVisitor  # noqa: E402
+
+
+class _ChunkMemFile(io.RawIOBase):
+    """4 MiB chunk-backed seekable buffer avoiding contiguous io.BytesIO realloc spikes on tight-RAM hosts."""
+
+    def __init__(self, chunk_size: int = 4 * 1024 * 1024):
+        super().__init__()
+        self.cs = chunk_size
+        self.chunks: list[bytearray] = []
+        self.pos = 0
+        self.size = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self.pos
+
+    @property
+    def nbytes(self) -> int:
+        return self.size
+
+    def seek(self, off: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            self.pos = max(0, off)
+        elif whence == io.SEEK_CUR:
+            self.pos = max(0, self.pos + off)
+        elif whence == io.SEEK_END:
+            self.pos = max(0, self.size + off)
+        return self.pos
+
+    def write(self, b) -> int:
+        mv = memoryview(b).cast("B")
+        n = mv.nbytes
+        i = 0
+        while i < n:
+            ci, co = divmod(self.pos, self.cs)
+            while ci >= len(self.chunks):
+                self.chunks.append(bytearray(self.cs))
+            take = min(n - i, self.cs - co)
+            self.chunks[ci][co : co + take] = mv[i : i + take]
+            self.pos += take
+            i += take
+            if self.pos > self.size:
+                self.size = self.pos
+        return n
+
+    def readinto(self, b) -> int:
+        if self.pos >= self.size:
+            return 0
+        mv = memoryview(b).cast("B")
+        n = min(mv.nbytes, self.size - self.pos)
+        i = 0
+        while i < n:
+            ci, co = divmod(self.pos, self.cs)
+            take = min(n - i, self.cs - co)
+            mv[i : i + take] = self.chunks[ci][co : co + take]
+            self.pos += take
+            i += take
+        return n
+
+    def close(self) -> None:
+        self.pos = 0
+
+    def free(self) -> None:
+        self.chunks.clear()
+        self.size = 0
+        self.pos = 0
+        super().close()
 
 
 def _load_nb() -> dict:
@@ -133,6 +209,8 @@ def test_3_execution_order_hf_env_and_bootstrap(cells: list[dict]) -> None:
     c2 = "".join(cells[2]["source"])
     for key in ("HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE", "TORCH_HOME"):
         assert f'os.environ["{key}"]' in c2
+    assert "PYTORCH_CUDA_ALLOC_CONF" in c2 and "expandable_segments:True" in c2
+    assert c2.index("PYTORCH_CUDA_ALLOC_CONF") < c2.index("import torch")
 
     c4 = "".join(cells[4]["source"])
     fn_block = c4.split("def _git_cmd(")[1].split("GIT_PROVENANCE = _bootstrap_b2_repository()")[0]
@@ -243,8 +321,10 @@ def test_4_b2_config_and_references(cells: list[dict]) -> None:
     assert cfg.effective_batch_size == 32 and cfg.eval_batch_size == 64
     assert cfg.micro_batch_candidates == [32, 16, 8, 4]
     assert cfg.execution_mode == "t4_amp" and cfg.amp is True and cfg.amp_dtype == "float16"
+    assert abs(cfg.preflight_min_vram_headroom_mb - 1024.0) < 1e-9
     assert ns["AUTO_TRAIN_AFTER_PREFLIGHT"] is True
     assert ns["RUN_TRAINING"] is False and ns["PREFLIGHT_PASSED"] is False
+    assert "del x, out, raw_loss, scaled_loss" in "".join(cells[46]["source"])
 
     # Preprocessing check (256->224, no 480)
     c16 = "".join(cells[16]["source"])
@@ -347,6 +427,34 @@ def test_5_live_cpu_architecture_grads_step_and_gate(cells: list[dict]) -> None:
 
             # Run Cell 34 (AMP setup helpers)
             exec(compile("".join(cells[34]["source"]), "c34", "exec"), ns)
+
+            # Verify Cell 36 steady-state preflight (Phase 1+2 AdamW+accum) rejects <1024M headroom & steps down 4->2
+            c36_defs = "".join(cells[36]["source"]).split("B2_PREFLIGHT_JSON =")[0]
+            pf_ns = {
+                **ns,
+                "shutil": __import__("shutil"),
+                "ACTIVE_DATASETS": {"train": [0] * 8, "calibration": [0] * 4, "test": [0] * 4},
+                "build_resumable_train_loader": lambda *a, micro_batch_size=4, **kw: ([(None, torch.randn(micro_batch_size, 3, 224, 224), torch.zeros(micro_batch_size), [f"tr_{i}.png" for i in range(micro_batch_size)], ["NORMAL"] * micro_batch_size)], None),
+                "get_eval_loader": lambda dset, batch_size=2: [(None, torch.randn(min(batch_size, len(dset)), 3, 224, 224), torch.zeros(min(batch_size, len(dset))), ["ev.png"] * min(batch_size, len(dset)), ["NORMAL"] * min(batch_size, len(dset)))],
+                "wrap_model_for_devices": lambda m, force_single_gpu=False: (m, torch.device("cpu"), [0] if force_single_gpu else [0, 1]),
+                "make_b2_amp_helpers": lambda *a, **kw: (None, nullcontext),
+                "EFFECTIVE_BATCH_SIZE": 4,
+                "MICRO_BATCH_CANDIDATES": [4, 2],
+                "EVAL_CANDIDATE_BATCHES": [2],
+                "MIN_REQUIRED_DISK_GB": 0.0,
+                "GPU_COUNT": 1,
+                "cfg": types.SimpleNamespace(**{**ns["CONFIG"], "require_cuda_for_full_training": False, "effective_batch_size": 4, "preflight_min_vram_headroom_mb": 1024.0}),
+            }
+            exec(compile(c36_defs, "c36_defs", "exec"), pf_ns)
+            tr_peaks = iter([14600.0, 11800.0, 4000.0])  # cand 4 tight (<1024M), cand 2 safe (>=1024M), eval safe
+            pf_ns["get_gpu_mem_stats"] = lambda: [{"gpu": 0, "name": "Tesla T4", "alloc_mb": 11000.0, "reserved_mb": 12000.0, "peak_mb": next(tr_peaks), "free_mb": 2000.0, "total_mb": 14911.0}]
+            with mock.patch("torch.cuda.is_available", return_value=True), mock.patch("torch.cuda.device_count", return_value=1), mock.patch("torch.cuda.reset_peak_memory_stats"), mock.patch("torch.cuda.empty_cache"):
+                pf_res = pf_ns["run_b2_memory_and_disk_preflight"]()
+            assert pf_res["all_checks_passed"] is True
+            assert pf_res["train_probes"][0]["batch_size"] == 4 and pf_res["train_probes"][0]["status"] == "LOW_HEADROOM"
+            assert pf_res["selected_micro_batch_size"] == 2 and pf_res["selected_grad_accum_steps"] == 2
+            del pf_ns, pf_res
+            gc.collect()
 
             # Supply synthetic batches + mock successful preflight report to test Cells 38, 40, 42
             def _syn_train_ldr(dset, micro_batch_size=2, total_micro_batches=2, seed=0, num_workers=0):
@@ -494,8 +602,8 @@ def test_6_compact_checkpoint_roundtrip_and_auto_resume(cells: list[dict]) -> No
                 if low_disk6:
                     ap = os.path.abspath(str(path))
                     if ap in mem_blobs6:
-                        mem_blobs6[ap].close()
-                    buf = io.BytesIO()
+                        mem_blobs6[ap].free()
+                    buf = _ChunkMemFile()
                     torch.save(payload, buf)
                     buf.seek(0)
                     mem_blobs6[ap] = buf
@@ -513,13 +621,13 @@ def test_6_compact_checkpoint_roundtrip_and_auto_resume(cells: list[dict]) -> No
 
             def _t6_size(p):
                 ap = os.path.abspath(str(p))
-                return mem_blobs6[ap].getbuffer().nbytes if ap in mem_blobs6 else orig_getsize6(p)
+                return mem_blobs6[ap].nbytes if ap in mem_blobs6 else orig_getsize6(p)
 
             ns["_atomic_torch_save"] = _t6_save
             with mock.patch("torch.load", side_effect=_t6_load), mock.patch("os.path.getsize", side_effect=_t6_size):
                 ns["B2_CKPT_ROUNDTRIP"] = ns["verify_b2_checkpoint_roundtrip"]()
                 for _b in mem_blobs6.values():
-                    _b.close()
+                    _b.free()
                 mem_blobs6.clear()
                 gc.collect()
 
@@ -560,7 +668,7 @@ def test_6_compact_checkpoint_roundtrip_and_auto_resume(cells: list[dict]) -> No
                 assert act_arch == "fresh_archived" and Path(arch_ctx["archived_to"]).is_dir()
 
                 for _b in mem_blobs6.values():
-                    _b.close()
+                    _b.free()
                 mem_blobs6.clear()
                 del m_tmp, opt_tmp, sch_tmp
                 gc.collect()
@@ -778,27 +886,27 @@ def test_7_end_to_end_synthetic_grad_accum_and_resume_pipeline(cells: list[dict]
                         ap = os.path.abspath(str(path))
                         if low_disk and str(path).endswith("latest_recovery.pth"):
                             for _b in mem_rec_blobs.values():
-                                _b.close()
+                                _b.free()
                             mem_rec_blobs.clear()
                             gc.collect()
-                            buf = io.BytesIO()
+                            buf = _ChunkMemFile()
                             torch.save(payload, buf)
                             buf.seek(0)
                             mem_rec_blobs[ap] = buf
                             Path(path).write_bytes(b"mem_backed_recovery_ckpt")
                         elif very_low_disk and str(path).endswith("final_inference.pth"):
                             for _b in mem_rec_blobs.values():
-                                _b.close()
+                                _b.free()
                             mem_rec_blobs.clear()
                             for _b in mem_final_blobs.values():
-                                _b.close()
+                                _b.free()
                             mem_final_blobs.clear()
                             gc.collect()
-                            buf = io.BytesIO()
+                            buf = _ChunkMemFile()
                             torch.save(payload, buf)
                             buf.seek(0)
                             mem_final_blobs[ap] = buf
-                            mem_final_sizes[ap] = buf.getbuffer().nbytes
+                            mem_final_sizes[ap] = buf.nbytes
                             Path(path).write_bytes(b"mem_backed_final_ckpt")
                         else:
                             orig_atomic_save(payload, path)
@@ -812,7 +920,7 @@ def test_7_end_to_end_synthetic_grad_accum_and_resume_pipeline(cells: list[dict]
                             buf = mem_rec_blobs.pop(ap)
                             buf.seek(0)
                             res = orig_torch_load(buf, *a, **kw)
-                            buf.close()
+                            buf.free()
                             del buf
                             gc.collect()
                             return res
@@ -825,11 +933,11 @@ def test_7_end_to_end_synthetic_grad_accum_and_resume_pipeline(cells: list[dict]
                     def _test7_getsize(p):
                         ap = os.path.abspath(str(p))
                         if ap in mem_rec_blobs:
-                            return mem_rec_blobs[ap].getbuffer().nbytes
+                            return mem_rec_blobs[ap].nbytes
                         if ap in mem_final_sizes:
                             return mem_final_sizes[ap]
                         if ap in zip_mem_blobs:
-                            return zip_mem_blobs[ap].getbuffer().nbytes
+                            return zip_mem_blobs[ap].nbytes
                         return orig_getsize7(p)
 
                     def _test7_replace(src, dst):
@@ -837,7 +945,7 @@ def test_7_end_to_end_synthetic_grad_accum_and_resume_pipeline(cells: list[dict]
                         apd = os.path.abspath(str(dst))
                         if aps in zip_mem_blobs:
                             if apd in zip_mem_blobs:
-                                zip_mem_blobs[apd].close()
+                                zip_mem_blobs[apd].free()
                             zip_mem_blobs[apd] = zip_mem_blobs.pop(aps)
                             Path(dst).write_bytes(b"mem_backed_zip")
                             if os.path.exists(src):
@@ -866,16 +974,17 @@ def test_7_end_to_end_synthetic_grad_accum_and_resume_pipeline(cells: list[dict]
                             ap = os.path.abspath(str(filename))
                             if ap in mem_final_blobs:
                                 m_buf = mem_final_blobs.pop(ap)
-                                m_buf.seek(0)
                                 member = arcname if arcname is not None else os.path.basename(ap)
-                                view = m_buf.getbuffer()
-                                mem_final_sizes[ap] = view.nbytes
+                                mem_final_sizes[ap] = m_buf.nbytes
                                 with self._zf.open(member, "w") as dst_z:
-                                    step = 4 * 1024 * 1024
-                                    for off in range(0, len(view), step):
-                                        dst_z.write(view[off:off + step])
-                                view.release()
-                                m_buf.close()
+                                    rem = m_buf.size
+                                    for chunk in m_buf.chunks:
+                                        if rem <= 0:
+                                            break
+                                        take = min(rem, len(chunk))
+                                        dst_z.write(memoryview(chunk)[:take])
+                                        rem -= take
+                                m_buf.free()
                                 del m_buf
                                 gc.collect()
                             else:
@@ -888,7 +997,7 @@ def test_7_end_to_end_synthetic_grad_accum_and_resume_pipeline(cells: list[dict]
                         if very_low_disk and isinstance(file, (str, os.PathLike)) and (str(file).endswith(".zip") or str(file).endswith(".zip.tmp")):
                             ap = os.path.abspath(str(file))
                             if "w" in mode:
-                                zbuf = io.BytesIO()
+                                zbuf = _ChunkMemFile()
                                 return _MemZipProxy7(ap, zbuf, orig_zipfile7(zbuf, mode=mode, *a, **kw))
                             if "r" in mode and ap in zip_mem_blobs:
                                 zbuf = zip_mem_blobs[ap]
@@ -903,7 +1012,7 @@ def test_7_end_to_end_synthetic_grad_accum_and_resume_pipeline(cells: list[dict]
                         finally:
                             for _store in (mem_rec_blobs, mem_final_blobs, zip_mem_blobs):
                                 for _b in _store.values():
-                                    _b.close()
+                                    _b.free()
                                 _store.clear()
                             gc.collect()
 
@@ -933,7 +1042,7 @@ def test_7_end_to_end_synthetic_grad_accum_and_resume_pipeline(cells: list[dict]
                         # Part B: Resume from update 1 -> update 2 cleanly (4 total micro-batches, 2 optimizer updates)
                         ns["TRAIN_SUMMARY"] = ns["run_isic_b2_training"](seed=0, run_dir=str(out_root), num_train_iter=2, policy="auto")
                         for _b in mem_rec_blobs.values():
-                            _b.close()
+                            _b.free()
                         mem_rec_blobs.clear()
                         gc.collect()
 
