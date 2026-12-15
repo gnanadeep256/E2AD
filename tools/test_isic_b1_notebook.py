@@ -497,7 +497,63 @@ def test_5_synthetic_cpu_frozen_encoder_probe(cells: list[dict]) -> None:
             assert rep["model_checks"]["frozen_stages_have_zero_grads"] is True
             assert rep["model_checks"]["optimizer_update_succeeded"] is True
 
-    print("[PASS] Test 5: 224x224 4-stage DaViT shapes, frozen encoder, diagnostic TCCL & shared preflight passed")
+            # Execute actual notebook Cell 32 (forward smoke) & Cell 34 (2-step SA.gamma->query_conv grad verification)
+            def _make_cell_model(pretrained_encoder=True):
+                return E2AD(
+                    img_size=224,
+                    train_encoder=False,
+                    stop_grad=True,
+                    reshape=True,
+                    bn_pretrain=False,
+                    encoder_name="medimageinsight_davit",
+                    pretrained_encoder=bool(pretrained_encoder),
+                    encoder_kwargs={
+                        "input_size": 224,
+                        "freeze_first_stages": 4,
+                        "gradient_checkpointing": False,
+                        "snapshot_root": str(snap),
+                        "verify_checkpoint_hash": False,
+                    },
+                    alpha_aux=0.5,
+                    include_aux_in_loss=False,
+                )
+
+            def _syn_train_loader(dset, micro_batch_size=2, total_micro_batches=1, seed=0, num_workers=0):
+                b = [
+                    (
+                        None,
+                        torch.randn(micro_batch_size, 3, 224, 224),
+                        torch.zeros(micro_batch_size),
+                        [f"tr_{i}_{j}.png" for j in range(micro_batch_size)],
+                        ["NORMAL"] * micro_batch_size,
+                    )
+                    for i in range(total_micro_batches)
+                ]
+                return b, None
+
+            cell_ns = {
+                "__builtins__": __builtins__,
+                "torch": torch,
+                "gc": gc,
+                "RUN_TRAINING": False,
+                "ACTIVE_DATASETS": {"train": [0] * 10},
+                "cfg": types.SimpleNamespace(
+                    seed=0, medimage_input_size=224, optim="AdamW",
+                    lr_decoder=1e-4, weight_decay=1e-4, grad_clip=1.0,
+                ),
+                "build_resumable_train_loader": _syn_train_loader,
+                "build_e2ad_model": _make_cell_model,
+                "wrap_model_for_devices": lambda m, force_single_gpu=True: (m, torch.device("cpu"), []),
+                "unwrap_model": ns["unwrap_model"],
+                "get_b1_optimizer": ns["get_b1_optimizer"],
+            }
+            exec(compile("".join(cells[32]["source"]), "cell32_smoke", "exec"), cell_ns)
+            assert cell_ns["FORWARD_SMOKE_REPORT"]["status"] == "PASS"
+            exec(compile("".join(cells[34]["source"]), "cell34_grad", "exec"), cell_ns)
+            assert cell_ns["GRAD_VERIFY_REPORT"]["status"] == "PASS"
+            assert all(v > 0.0 for v in cell_ns["GRAD_VERIFY_REPORT"]["step2_sa_query_grad_norms"].values())
+
+    print("[PASS] Test 5: 224x224 4-stage DaViT shapes, frozen encoder, diagnostic TCCL, Cell 32/34 probes & shared preflight passed")
 
 
 def test_6_two_stage_gate(cells: list[dict]) -> None:
