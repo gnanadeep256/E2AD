@@ -314,6 +314,12 @@ def test_5_live_cpu_architecture_grads_step_and_gate(cells: list[dict]) -> None:
             # Run Cell 26 (E2AD construction, patching verify_checkpoint_hash=False for synthetic weights)
             c26 = "".join(cells[26]["source"]).replace("verify_hash=True", "verify_hash=False")
             exec(compile(c26, "c26", "exec"), ns)
+            assert all(type(getattr(ns["_audit_m"], f"sa{k}")) is ns["_FP32AutocastSafeSA"] for k in range(1, 5))
+            rep_sa2 = ns["_audit_m"].sa2._replicate_for_data_parallel()
+            assert type(rep_sa2) is ns["_FP32AutocastSafeSA"] and isinstance(rep_sa2, SA)
+            with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+                assert ns["_audit_m"].sa2(torch.randn(1, 512, 28, 28, dtype=torch.float16)).dtype == torch.float32
+            del rep_sa2
 
             # Run Cell 28 (all 4 DaViT stages trainable, norms/head frozen, DropPath active in train())
             exec(compile("".join(cells[28]["source"]), "c28", "exec"), ns)
@@ -367,12 +373,20 @@ def test_5_live_cpu_architecture_grads_step_and_gate(cells: list[dict]) -> None:
             assert gr["status"] == "PASS" and gr["tccl_requires_grad"] is True and gr["tccl_e4_grad_norm"] > 0.0
             assert gr["unused_tail_grads"] == 0
             assert len(gr["step1_norms"]) == 10 and all(v > 0.0 for v in gr["step1_norms"].values())
+            for mn in ("sa1", "sa2", "sa3", "sa4"):
+                for proj in ("q", "k", "v", "qkv"):
+                    assert gr["step2_norms"][f"{mn}_{proj}"] > 0.0
 
-            # Run Cell 42 (2-step parameter update across E1..E4, Dec1..2, SA1..4 & Two-Stage Gate)
+            # Run Cell 42 (6-step warmup parameter update across E1..E4, Dec1..2, SA1..4 & Two-Stage Gate)
             exec(compile("".join(cells[42]["source"]), "c42", "exec"), ns)
             sr = ns["STEP_VERIFY_REPORT"]
-            assert sr["status"] == "PASS" and sr["tail_unchanged"] is True and sr["steps_completed"] == 2
-            for wk in ("e1", "e2", "e3", "e4", "dec1", "dec2", "sa1_q_step2", "sa2_q_step2", "sa3_q_step2", "sa4_q_step2"):
+            assert sr["status"] == "PASS" and sr["tail_unchanged"] is True and sr["steps_completed"] == 6
+            for wk in (
+                "e1", "e2", "e3", "e4", "dec1", "dec2",
+                "sa1_gamma_step1", "sa2_gamma_step1", "sa3_gamma_step1", "sa4_gamma_step1",
+                "sa1_q_step2to6", "sa2_q_step2to6", "sa3_q_step2to6", "sa4_q_step2to6",
+                "sa1_k_step2to6", "sa2_k_step2to6", "sa3_k_step2to6", "sa4_k_step2to6",
+            ):
                 assert sr["weight_l2_deltas"][wk] > 0.0
             assert ns["PREFLIGHT_PASSED"] is True and ns["RUN_TRAINING"] is True
 
@@ -453,6 +467,12 @@ def test_6_compact_checkpoint_roundtrip_and_auto_resume(cells: list[dict]) -> No
 
             c26 = "".join(cells[26]["source"]).replace("verify_hash=True", "verify_hash=False")
             exec(compile(c26, "c26", "exec"), ns)
+            assert all(type(getattr(ns["_audit_m"], f"sa{k}")) is ns["_FP32AutocastSafeSA"] for k in range(1, 5))
+            rep_sa2 = ns["_audit_m"].sa2._replicate_for_data_parallel()
+            assert type(rep_sa2) is ns["_FP32AutocastSafeSA"] and isinstance(rep_sa2, SA)
+            with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+                assert ns["_audit_m"].sa2(torch.randn(1, 512, 28, 28, dtype=torch.float16)).dtype == torch.float32
+            del rep_sa2
             ns["MODEL_PARAM_AUDIT"] = {
                 "total_trainable_params": sum(p.numel() for p in ns["_audit_m"].parameters() if p.requires_grad)
             }
