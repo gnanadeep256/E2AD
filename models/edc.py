@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.modules.batchnorm import _BatchNorm
+from contextlib import nullcontext
 import torchvision
 import math
 from copy import deepcopy
@@ -87,6 +88,7 @@ class E2AD(nn.Module):
                  pretrained_encoder=True,
                  encoder_kwargs=None,
                  alpha_aux=0.5,
+                 include_aux_in_loss=True,
                  ):
         super().__init__()
 
@@ -123,12 +125,19 @@ class E2AD(nn.Module):
         self.bn_pretrain = bn_pretrain
         self.anomap_layer = anomap_layer
         self.alpha_aux = float(alpha_aux)
+        self.include_aux_in_loss = bool(include_aux_in_loss)
 
         self.sa1 = SA(1024)
         self.sa2 = SA(512)
 
         self.sa3 = SA(1024)
         self.sa4 = SA(512)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if not self.train_encoder:
+            self.edc_encoder.eval()
+        return self
 
     def forward(self, x, return_rcar_maps=False):
         if not self.train_encoder and self.edc_encoder.training:
@@ -142,11 +151,13 @@ class E2AD(nn.Module):
         x_rot = torch.rot90(x, 2, (2, 3))
         B = x.shape[0]
 
-        _, e1_1, e2_1, e3_1, e4_1 = self.edc_encoder(x)
-        _, e1_2, e2_2, e3_2, e4_2 = self.edc_encoder(x_rot)        
-        
-        e4_1_global = self.edc_encoder.avgpool(e4_1).view(B,-1)
-        e4_2_global = self.edc_encoder.avgpool(e4_2).view(B,-1)
+        enc_ctx = nullcontext() if self.train_encoder else torch.no_grad()
+        with enc_ctx:
+            _, e1_1, e2_1, e3_1, e4_1 = self.edc_encoder(x)
+            _, e1_2, e2_2, e3_2, e4_2 = self.edc_encoder(x_rot)
+
+            e4_1_global = self.edc_encoder.avgpool(e4_1).view(B,-1)
+            e4_2_global = self.edc_encoder.avgpool(e4_2).view(B,-1)
         
         e2_1_sa = self.sa2(e2_1)
         e3_1_sa = self.sa1(e3_1)
@@ -187,8 +198,8 @@ class E2AD(nn.Module):
         
         loss_1 = (l1 + l2 + l3)
         loss_2 = (l4 + l5 + l6)
-        
-        loss = (0.5 * loss_1 + 0.5 * loss_2) + self.alpha_aux * e_loss
+        loss_reconstruction = 0.5 * loss_1 + 0.5 * loss_2
+        loss = (loss_reconstruction + self.alpha_aux * e_loss) if self.include_aux_in_loss else loss_reconstruction
 
         p2 = F.interpolate(p2, scale_factor=2)
         p3 = F.interpolate(p3, scale_factor=4)
@@ -209,6 +220,7 @@ class E2AD(nn.Module):
 
         ret_dict = {
             'loss': loss,
+            'loss_reconstruction': loss_reconstruction.detach(),
             'loss_O': loss_1.detach(),
             'loss_T': loss_2.detach(),
             'loss_aux': e_loss.detach(),

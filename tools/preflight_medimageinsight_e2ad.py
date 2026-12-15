@@ -100,17 +100,28 @@ def _unwrap(m: nn.Module) -> nn.Module:
     return m.module if isinstance(m, nn.DataParallel) else m
 
 
-def _verify_gradient_coverage(ref: nn.Module, freeze_first_stages: int) -> tuple:
+def _verify_gradient_coverage(ref: nn.Module, freeze_first_stages: int, train_encoder: bool = True) -> tuple:
     stage_grads = []
     for s_idx, (conv, block) in enumerate(zip(ref.edc_encoder.davit.convs, ref.edc_encoder.davit.blocks)):
+        all_stage_grads = [
+            p.grad for p in list(conv.parameters()) + list(block.parameters())
+            if p.grad is not None
+        ]
+        if (not train_encoder or s_idx < freeze_first_stages) and all_stage_grads:
+            raise AssertionError(f"Frozen encoder stage {s_idx + 1} unexpectedly received gradients.")
         grads = [
             p.grad for p in list(conv.parameters()) + list(block.parameters())
             if p.requires_grad and p.grad is not None
         ]
         norm = float(torch.sqrt(sum(g.detach().float().pow(2).sum() for g in grads)).item()) if grads else 0.0
         stage_grads.append({"stage": s_idx + 1, "grad_norm": norm, "nonzero": norm > 0.0})
-    if not all(item["nonzero"] for item in stage_grads[freeze_first_stages:]):
+    if train_encoder and not all(item["nonzero"] for item in stage_grads[freeze_first_stages:]):
         raise RuntimeError(f"Zero or missing gradients in trainable DaViT stages: {stage_grads}")
+
+    if not train_encoder:
+        for p in ref.edc_encoder.parameters():
+            if p.grad is not None:
+                raise AssertionError("Frozen `edc_encoder` parameter unexpectedly received a gradient.")
 
     for attr in ("norms", "head"):
         mod = getattr(ref.edc_encoder.davit, attr, None)
@@ -154,6 +165,8 @@ def run_e2ad_step_probe(
     use_amp: bool = False,
     verify_checkpoint_hash: bool = False,
     run_stage_audit: bool = False,
+    train_encoder: bool = True,
+    include_aux_in_loss: bool = True,
 ) -> dict:
     """Build full E2AD(MedImageInsight), run forward + backward + single optimizer step, and measure VRAM."""
     from contextlib import nullcontext
@@ -174,10 +187,11 @@ def run_e2ad_step_probe(
     try:
         base_model = E2AD(
             img_size=input_size,
-            train_encoder=True,
+            train_encoder=bool(train_encoder),
             bn_pretrain=bn_pretrain,
             encoder_name="medimageinsight_davit",
             pretrained_encoder=pretrained,
+            include_aux_in_loss=bool(include_aux_in_loss),
             encoder_kwargs={
                 "input_size": input_size,
                 "freeze_first_stages": freeze_first_stages,
@@ -192,15 +206,19 @@ def run_e2ad_step_probe(
         param_report = ref.edc_encoder.stage_parameter_report()
         if param_report["unused_norms_trainable"] != 0 or param_report["unused_head_trainable"] != 0:
             raise AssertionError(f"Unused DaViT modules remained trainable: {param_report}")
+        if not train_encoder:
+            if any(p.requires_grad for p in ref.edc_encoder.parameters()):
+                raise AssertionError("Frozen encoder (`train_encoder=False`) still has requires_grad=True params.")
 
         enc_params = [p for p in ref.edc_encoder.parameters() if p.requires_grad]
         enc_ids = {id(p) for p in enc_params}
         other_params = [p for p in ref.parameters() if p.requires_grad and id(p) not in enc_ids]
+        param_groups = []
+        if enc_params:
+            param_groups.append({"params": enc_params, "lr": lr_encoder, "weight_decay": weight_decay})
+        param_groups.append({"params": other_params, "lr": lr_decoder, "weight_decay": weight_decay})
         optimizer = torch.optim.AdamW(
-            [
-                {"params": enc_params, "lr": lr_encoder, "weight_decay": weight_decay},
-                {"params": other_params, "lr": lr_decoder, "weight_decay": weight_decay},
-            ],
+            param_groups,
             lr=lr_decoder,
             weight_decay=weight_decay,
         )
@@ -252,12 +270,15 @@ def run_e2ad_step_probe(
         with amp_cm():
             out = model(x)
             dp_checks = inspect_davit_training_and_droppath(ref.edc_encoder)
-            if freeze_first_stages < 4:
+            if train_encoder and freeze_first_stages < 4:
                 if not dp_checks["encoder_training"]:
                     raise AssertionError("DaViT encoder entered eval() during training forward (bn_pretrain bug).")
                 for st in dp_checks["stages"]:
                     if not st["frozen"] and (not st["block_training"] or st["droppath_active_count"] < st["droppath_count"]):
                         raise AssertionError(f"Trainable DaViT block/DropPath disabled during training forward: {st}")
+            elif not train_encoder:
+                if dp_checks["encoder_training"]:
+                    raise AssertionError("Frozen encoder (`train_encoder=False`) must remain in eval() mode during training.")
             loss = out["loss"].mean()
 
         for key in ("loss", "loss_O", "loss_T", "loss_aux"):
@@ -278,13 +299,14 @@ def run_e2ad_step_probe(
         loss_t_val = float(out["loss_T"].mean().detach().item())
         loss_aux_val = float(out["loss_aux"].mean().detach().item())
         loss_tot_val = float(loss.detach().item())
-        expected_eq = 0.5 * loss_o_val + 0.5 * loss_t_val + float(ref.alpha_aux) * loss_aux_val
+        expected_eq = 0.5 * loss_o_val + 0.5 * loss_t_val + (float(ref.alpha_aux) * loss_aux_val if include_aux_in_loss else 0.0)
         eq_diff = abs(loss_tot_val - expected_eq)
         tol = 5e-3 if use_amp else 1e-5
         if eq_diff > tol:
-            raise AssertionError(f"Total loss mismatch vs 0.5*LO+0.5*LT+alpha*Laux: diff={eq_diff}")
+            raise AssertionError(f"Total loss mismatch vs expected formula: diff={eq_diff}")
 
         enc_probe = ref.edc_encoder.first_trainable_parameter()
+        frozen_probe = next(ref.edc_encoder.parameters()).detach().clone()
         dec_probe = ref.edc_decoder_1.layer1[0].conv1.weight
         enc_before = enc_probe.detach().clone() if enc_probe is not None else None
         dec_before = dec_probe.detach().clone()
@@ -292,21 +314,24 @@ def run_e2ad_step_probe(
         if scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            stage_grads, module_grad_norms = _verify_gradient_coverage(ref, freeze_first_stages)
+            stage_grads, module_grad_norms = _verify_gradient_coverage(ref, freeze_first_stages, train_encoder=bool(train_encoder))
             torch.nn.utils.clip_grad_norm_(ref.parameters(), grad_clip)
             scaler.step(optimizer)
             scaler.update()
         else:
             loss.backward()
-            stage_grads, module_grad_norms = _verify_gradient_coverage(ref, freeze_first_stages)
+            stage_grads, module_grad_norms = _verify_gradient_coverage(ref, freeze_first_stages, train_encoder=bool(train_encoder))
             torch.nn.utils.clip_grad_norm_(ref.parameters(), grad_clip)
             optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
         enc_delta = float(torch.norm(enc_probe.detach().float() - enc_before.float()).item()) if enc_before is not None else 0.0
+        frozen_first_delta = float(torch.norm(next(ref.edc_encoder.parameters()).detach().float() - frozen_probe.float()).item())
         dec_delta = float(torch.norm(dec_probe.detach().float() - dec_before.float()).item())
         if enc_before is not None and enc_delta <= 0.0:
             raise RuntimeError("Trainable MedImageInsight parameter did not update on optimizer.step().")
+        if (not train_encoder or freeze_first_stages == 4) and frozen_first_delta != 0.0:
+            raise RuntimeError("Frozen MedImageInsight parameter changed on optimizer.step().")
         if dec_delta <= 0.0:
             raise RuntimeError("Decoder parameter did not update on optimizer.step().")
 
@@ -331,6 +356,8 @@ def run_e2ad_step_probe(
             "per_gpu_batch_size": (int(x.shape[0]) // len(gpu_ids)) if len(gpu_ids) > 1 else int(x.shape[0]),
             "gpu_ids": gpu_ids,
             "data_parallel": isinstance(model, nn.DataParallel),
+            "train_encoder": bool(train_encoder),
+            "include_aux_in_loss": bool(include_aux_in_loss),
             "bn_pretrain_tested": bn_pretrain,
             "encoder_training_mode_preserved": bool(ref.edc_encoder.training),
             "droppath_training_checks": dp_checks,
@@ -338,6 +365,7 @@ def run_e2ad_step_probe(
             "loss": loss_tot_val,
             "forward_losses": {
                 "loss": loss_tot_val,
+                "loss_reconstruction": float(out.get("loss_reconstruction", out["loss"]).mean().detach().item()),
                 "loss_O": loss_o_val,
                 "loss_T": loss_t_val,
                 "loss_aux": loss_aux_val,
@@ -352,8 +380,10 @@ def run_e2ad_step_probe(
             "optimizer_coverage": opt_cov,
             "optimizer_step_weight_changes": {
                 "encoder_probe_l2_delta": enc_delta,
+                "frozen_encoder_probe_l2_delta": frozen_first_delta,
                 "decoder_probe_l2_delta": dec_delta,
                 "encoder_updated": bool(enc_delta > 0.0),
+                "frozen_encoder_unchanged": bool(frozen_first_delta == 0.0),
                 "decoder_updated": bool(dec_delta > 0.0),
             },
             "vram_before": vram_before,
@@ -384,7 +414,7 @@ def run_e2ad_step_probe(
     finally:
         if optimizer is not None:
             optimizer.zero_grad(set_to_none=True)
-        loss = out = x = enc_before = dec_before = scaler = optimizer = model = base_model = None
+        loss = out = x = enc_before = frozen_probe = dec_before = scaler = optimizer = model = base_model = None
         try:
             reset_cuda_peak_and_cache()
         except Exception:
@@ -405,6 +435,8 @@ def run_e2ad_eval_probe(
     x_cpu: torch.Tensor = None,
     use_amp: bool = False,
     verify_checkpoint_hash: bool = False,
+    train_encoder: bool = True,
+    include_aux_in_loss: bool = True,
 ) -> dict:
     """Probe the exact two-view E2AD evaluation inference path and anomaly-map aggregation."""
     from contextlib import nullcontext
@@ -425,10 +457,11 @@ def run_e2ad_eval_probe(
     try:
         base_model = E2AD(
             img_size=input_size,
-            train_encoder=True,
+            train_encoder=bool(train_encoder),
             bn_pretrain=bn_pretrain,
             encoder_name="medimageinsight_davit",
             pretrained_encoder=pretrained,
+            include_aux_in_loss=bool(include_aux_in_loss),
             encoder_kwargs={
                 "input_size": input_size,
                 "freeze_first_stages": freeze_first_stages,
@@ -539,8 +572,10 @@ def run_e1_notebook_preflight(
     eval_candidate_batches: tuple = None,
     amap_reduction: str = "max",
     eval_sample_batch_fn=None,
+    train_encoder: bool = True,
+    include_aux_in_loss: bool = True,
 ) -> dict:
-    """Shared E1 preflight entrypoint invoked by E1 Kaggle notebooks (training + optional eval probes)."""
+    """Shared E1/B1 preflight entrypoint invoked by Kaggle notebooks (training + optional eval probes)."""
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
     gpu_details = per_gpu_vram_report()
     train_candidates = [int(b) for b in (train_candidate_batches or (32, 16, 8, 4, 2)) if int(b) > 0]
@@ -563,12 +598,14 @@ def run_e1_notebook_preflight(
         use_amp=use_amp,
         verify_checkpoint_hash=verify_checkpoint_hash,
         run_stage_audit=True,
+        train_encoder=bool(train_encoder),
+        include_aux_in_loss=bool(include_aux_in_loss),
     )
     if micro_res["status"] != "PASS":
         raise RuntimeError(f"E1 micro-batch preflight failed: {micro_res}")
 
     print(
-        f"[PASS] E1 Single-Device Smoke (BS=2, bn_pretrain={bn_pretrain}, enc_train_kept={micro_res['encoder_training_mode_preserved']}, "
+        f"[PASS] Single-Device Smoke (BS=2, train_encoder={train_encoder}, bn_pretrain={bn_pretrain}, enc_train_kept={micro_res['encoder_training_mode_preserved']}, "
         f"droppath_active={micro_res['droppath_training_checks']['droppath_active_in_trainable_stages']}/"
         f"{micro_res['droppath_training_checks']['droppath_total_in_trainable_stages']}) "
         f"| loss={micro_res['loss']:.4f} | VRAM={micro_res['vram_after_step']}"
@@ -614,6 +651,8 @@ def run_e1_notebook_preflight(
                 use_amp=use_amp,
                 verify_checkpoint_hash=False,
                 run_stage_audit=False,
+                train_encoder=bool(train_encoder),
+                include_aux_in_loss=bool(include_aux_in_loss),
             )
             probes.append(res)
             per_gpu_txt = f" (~{res['per_gpu_batch_size']}/GPU)" if (use_dual and res["status"] == "PASS") else ""
@@ -698,6 +737,8 @@ def run_e1_notebook_preflight(
                 x_cpu=x_ev,
                 use_amp=use_amp,
                 verify_checkpoint_hash=False,
+                train_encoder=bool(train_encoder),
+                include_aux_in_loss=bool(include_aux_in_loss),
             )
             eval_probes.append(ev_cpu_res)
             if ev_cpu_res["status"] != "PASS":
@@ -743,6 +784,8 @@ def run_e1_notebook_preflight(
                         x_cpu=x_ev,
                         use_amp=use_amp,
                         verify_checkpoint_hash=False,
+                        train_encoder=bool(train_encoder),
+                        include_aux_in_loss=bool(include_aux_in_loss),
                     )
                     eval_probes.append(ev_res)
                     per_gpu_ev_txt = f" (~{ev_res['per_gpu_batch_size']}/GPU)" if (ev_dp and ev_res["status"] == "PASS") else ""
@@ -809,6 +852,7 @@ def run_e1_notebook_preflight(
         [2, 1024, (input_size + 15) // 16, (input_size + 15) // 16],
         [2, 2048, (input_size + 31) // 32, (input_size + 31) // 32],
     ]
+    is_frozen_b1 = (not train_encoder) or (freeze_first_stages == 4)
     model_checks = {
         "checkpoint_loaded": bool((not pretrained) or (w_rep.get("coverage", 0.0) >= 0.99)),
         "checkpoint_sha256_verified": bool(
@@ -818,13 +862,22 @@ def run_e1_notebook_preflight(
         "decoders_independent": bool(mc_probe.get("decoders_independent", False)),
         "four_sasc_present": bool(mc_probe.get("four_sasc_present", False)),
         "unused_norms_head_frozen": bool(mc_probe.get("unused_norms_head_frozen", False)),
-        "all_intended_stages_have_grads": all(bool(g.get("nonzero")) for g in st_grads[freeze_first_stages:]),
+        "frozen_stages_have_zero_grads": all(not bool(g.get("nonzero")) for g in st_grads[:freeze_first_stages]),
+        "all_intended_stages_have_grads": (
+            all(not bool(g.get("nonzero")) for g in st_grads)
+            if is_frozen_b1
+            else all(bool(g.get("nonzero")) for g in st_grads[freeze_first_stages:])
+        ),
         "decoders_and_sasc_have_grads": all(
             float(mod_grads.get(k, 0.0)) > 0.0
             for k in ("edc_decoder_1", "edc_decoder_2", "sa1", "sa2", "sa3", "sa4")
         ),
         "losses_finite": bool((micro_res.get("forward_losses") or {}).get("p1_to_p6_finite", False)),
-        "optimizer_update_succeeded": bool(opt_steps.get("encoder_updated") and opt_steps.get("decoder_updated")),
+        "optimizer_update_succeeded": (
+            bool(opt_steps.get("decoder_updated") and opt_steps.get("frozen_encoder_unchanged"))
+            if is_frozen_b1
+            else bool(opt_steps.get("encoder_updated") and opt_steps.get("decoder_updated"))
+        ),
     }
 
     gpu_train_ok = True if n_gpus == 0 else (largest_safe_bs is not None and rec.get("effective_global_batch_size") == target_global_bs)
